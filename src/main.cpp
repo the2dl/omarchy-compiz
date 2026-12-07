@@ -98,6 +98,7 @@ static struct {
     SP<Config::Values::CStringValue> ambient;
     SP<Config::Values::CStringValue> ambientAmount;
     SP<Config::Values::CStringValue> ambientLayer;
+    SP<Config::Values::CStringValue> ambientColor;
     SP<Config::Values::CStringValue> cursorTrail;
     SP<Config::Values::CBoolValue>   cursorFind;
     SP<Config::Values::CBoolValue>   firepaint;
@@ -1393,6 +1394,12 @@ class CAmbientElement : public IPassElement {
                                 .soft   = L.soft * SCALE,
                                 .offset = {std::fmod(MS * CELL + T * L.drift * SCALE, WRAP), std::fmod(MS * CELL + T * L.fall * SCALE + WRAP * 64.0, WRAP)}});
         }
+        if (cfg.ambientColor->value() == "theme") {
+            const auto TH = currentTheme(false);
+            p.themed      = true;
+            p.accent      = TH.accent;
+            p.accent2     = TH.accent2;
+        }
         g_pFxRenderer->drawAmbient(ctx, p);
         return {};
     }
@@ -2530,11 +2537,16 @@ static void onTick() {
         if (rainOn())
             rainStep();
 
-        // When only the slow-drifting weather sky is running (no rain/snow/matrix/ambient),
-        // throttle compositor repaints to ~20 FPS so GPU stays near idle on 4K/5K displays.
-        const bool SKY_ONLY = followWeatherOn() && !snowOn() && !rainOn() && !matrixOn() && !ambientOn() && g_rainFlash <= 0.01F;
+        // Every repaint redraws the whole monitor, so slow scenes don't need the
+        // display's full rate: the drifting sky, stars and aurora get ~20 FPS,
+        // fireflies, leaves, blossoms and matrix ~30. Snow, rain and lightning
+        // move fast and stay at full rate.
+        const auto MODE     = ambientMode();
+        const bool FAST     = snowOn() || rainOn() || g_rainFlash > 0.01F;
+        const bool MEDIUM   = matrixOn() || MODE == AMBIENT_FIREFLIES || MODE == AMBIENT_LEAVES || MODE == AMBIENT_BLOSSOMS;
+        const auto INTERVAL = FAST ? std::chrono::milliseconds(0) : MEDIUM ? std::chrono::milliseconds(32) : std::chrono::milliseconds(48);
         const auto NOW_DMG  = Clock::now();
-        if (!SKY_ONLY || NOW_DMG - lastSkyDamage >= std::chrono::milliseconds(50)) {
+        if (NOW_DMG - lastSkyDamage >= INTERVAL) {
             for (const auto& m : State::monitorState()->monitors())
                 if (weatherVisibleOn(m))
                     g_pHyprRenderer->damageMonitor(m);
@@ -2644,6 +2656,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                  SStringValueOptions{.validator = oneOf({"light", "normal", "heavy"}, "ambient_amount must be light, normal or heavy")});
     cfg.ambientLayer  = makeShared<CStringValue>("plugin:omarchy_compiz:ambient_layer", "leaves, blossoms and fireflies behind windows or in front", "behind",
                                                 SStringValueOptions{.validator = oneOf({"front", "behind"}, "ambient_layer must be front or behind")});
+    cfg.ambientColor  = makeShared<CStringValue>("plugin:omarchy_compiz:ambient_color", "scene colors: natural, or theme (the Omarchy accents)", "natural",
+                                                SStringValueOptions{.validator = oneOf({"natural", "theme"}, "ambient_color must be natural or theme")});
     cfg.cursorTrail   = makeShared<CStringValue>("plugin:omarchy_compiz:cursor_trail", "none or sparkles", "none",
                                                SStringValueOptions{.validator = oneOf({"none", "sparkles"}, "cursor_trail must be none or sparkles")});
     cfg.cursorFind    = makeShared<CBoolValue>("plugin:omarchy_compiz:cursor_find", "shake the mouse to show where the pointer is", false);
@@ -2659,7 +2673,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                            cfg.snowLayer, cfg.snowAmount, cfg.snowWind, cfg.snowSettle, cfg.rain, cfg.rainAmount, cfg.rainLayer,
                                                            cfg.wobbly, cfg.wobblyStyle, cfg.workspaceMotion, cfg.matrix, cfg.matrixColor,
                                                            cfg.matrixAmount, cfg.matrixLayer, cfg.panelEffect, cfg.panelDurationMs, cfg.ambient, cfg.ambientAmount,
-                                                           cfg.ambientLayer, cfg.cursorTrail, cfg.cursorFind, cfg.firepaint, cfg.water, cfg.followWeather}) {
+                                                           cfg.ambientLayer, cfg.ambientColor, cfg.cursorTrail, cfg.cursorFind, cfg.firepaint, cfg.water, cfg.followWeather}) {
         HyprlandAPI::addConfigValueV2(PHANDLE, v);
     }
 
@@ -2707,7 +2721,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         nullptr);
     g_pEventLoopManager->addTimer(g_syncTimer);
 
-    return {"omarchy-compiz", "Compiz-style window effects, desktop scenes and pointer effects", "the2dl", "1.1.1"};
+    return {"omarchy-compiz", "Compiz-style window effects, desktop scenes and pointer effects", "the2dl", "1.2.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

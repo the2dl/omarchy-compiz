@@ -142,6 +142,8 @@ struct SAmbientParams {
     float                      amount = 0.5F;
     float                      dim    = 0.F;
     float                      time   = 0.F;
+    bool                       themed = false; // recolor with the Omarchy theme accents
+    std::array<float, 3>       accent = {0.35F, 1.F, 0.85F}, accent2 = {1.F, 0.35F, 0.75F};
     std::vector<SAmbientLayer> layers;
 };
 

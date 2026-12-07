@@ -60,6 +60,7 @@ Panel {
     ambient: ["none", "leaves", "blossoms", "fireflies", "stars", "aurora"],
     ambient_amount: ["light", "normal", "heavy"],
     ambient_layer: ["behind", "front"],
+    ambient_color: ["natural", "theme"],
     cursor_trail: ["none", "sparkles"]
   })
   readonly property var bools: ["enabled", "snow", "rain", "matrix", "wobbly", "cursor_find", "firepaint", "water", "follow_weather"]
@@ -170,6 +171,7 @@ Panel {
     case "weather_preview": return opts(["live", "sunrise", "sunny", "cloudy", "sunset", "night", "fog", "rain", "storm", "snow"], "weather")
     case "ambient_amount": return opts(choices.ambient_amount, "amount")
     case "ambient_layer": return opts(choices.ambient_layer, "layer")
+    case "ambient_color": return opts(choices.ambient_color, "color")
     case "snow_amount": case "rain_amount": case "matrix_amount": return opts(choices[key], "amount")
     case "snow_wind": return opts(choices.snow_wind, "wind")
     case "snow_layer": case "rain_layer": case "matrix_layer": return opts(choices[key], "layer")
@@ -217,8 +219,8 @@ Panel {
   readonly property var weatherRows: desktop === "snow" ? ["snow_amount", "snow_wind", "snow_layer"]
     : desktop === "rain" ? ["rain_amount", "rain_layer"]
     : desktop === "matrix" ? ["matrix_amount", "matrix_color", "matrix_layer"]
-    : desktop === "stars" || desktop === "aurora" ? ["ambient_amount"]
-    : desktop !== "off" ? ["ambient_amount", "ambient_layer"] : []
+    : desktop === "stars" || desktop === "aurora" ? ["ambient_amount", "ambient_color"]
+    : desktop !== "off" ? ["ambient_amount", "ambient_color", "ambient_layer"] : []
 
   // ---- Keyboard cursor ------------------------------------------------------------
 
@@ -616,6 +618,7 @@ Panel {
                 ChoiceRow { rowKey: "matrix_color"; visible: root.desktop === "matrix"; label: strings.t("row.color") }
                 ChoiceRow { rowKey: "matrix_layer"; visible: root.desktop === "matrix"; label: strings.t("row.layer") }
                 ChoiceRow { rowKey: "ambient_amount"; visible: root.weatherRows.indexOf("ambient_amount") >= 0; label: strings.t("row.amount") }
+                ChoiceRow { rowKey: "ambient_color"; visible: root.weatherRows.indexOf("ambient_color") >= 0; label: strings.t("row.color") }
                 ChoiceRow { rowKey: "ambient_layer"; visible: root.weatherRows.indexOf("ambient_layer") >= 0; label: strings.t("row.layer") }
               }
               SwitchRow { rowKey: "water"; visible: "water" in root.fx; label: strings.t("row.water"); hint: strings.t("hint.water") }

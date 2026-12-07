@@ -169,6 +169,7 @@ All of them go in the `omarchy_compiz = { … }` block.
 | `panel_duration_ms`      | `300`     | 80–2000                                                      |
 | `ambient`                | `none`    | `leaves`, `blossoms`, `fireflies`, `stars`, `aurora`          |
 | `ambient_amount`         | `normal`  | `light`, `normal`, `heavy`                                    |
+| `ambient_color`          | `natural` | `natural`, or `theme` to color the scene with the Omarchy accent colors |
 | `ambient_layer`          | `behind`  | leaves, blossoms, fireflies: `behind` or `front` (stars and aurora are always behind) |
 | `water`                  | `false`   | clicking the desktop ripples the wallpaper; raindrops too in the rain |
 | `follow_weather`         | `false`   | live local weather sky (sun/moon arc, real lunar phase, clouds, wind direction, shooting stars, fog, rain/snow) |

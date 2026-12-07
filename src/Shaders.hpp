@@ -1242,8 +1242,29 @@ uniform vec2  u_aoff[6];
 uniform vec4  u_area;
 uniform float u_amount;
 uniform float u_dim;
+uniform int   u_themed; // 1: recolor with the Omarchy theme accents
+uniform vec3  u_tint;   // theme accent
+uniform vec3  u_tint2;  // a second theme color, apart in hue
 
 const float AWRAP = 512.0;
+
+// theme colors brought up to a glowing brightness, so dark accents still read
+vec3 vivid(vec3 c) {
+    float m = max(max(c.r, c.g), c.b);
+    return m < 0.01 ? vec3(0.85) : c * max(1.0, 0.9 / m);
+}
+
+// 3-octave fbm for the aurora's fine ray detail (5 octaves cost twice as much)
+float fbm3(vec2 p) {
+    float v = 0.0, a = 0.5;
+    mat2  m = mat2(1.62, 1.18, -1.18, 1.62);
+    for (int i = 0; i < 3; i++) {
+        v += a * vnoise(p);
+        p  = m * p + vec2(11.3, 7.1);
+        a *= 0.5;
+    }
+    return v;
+}
 
 vec2 rot2(vec2 p, float a) {
     float c = cos(a), s = sin(a);
@@ -1296,7 +1317,11 @@ vec4 fallItem(vec2 px, int i, bool blossom) {
         float wavy = step(0.55, h4) * 0.08 * abs(sin(atan(q.y, q.x) * 4.0 + h * 9.0));
         d          = leafSdf(q) + wavy;
         int   k    = int(h2 * 3.999);
-        col        = k == 0 ? vec3(0.80, 0.17, 0.07) : k == 1 ? vec3(0.94, 0.43, 0.09) : k == 2 ? vec3(0.95, 0.70, 0.18) : vec3(0.56, 0.29, 0.10);
+        if (u_themed == 1) {
+            vec3 a1 = vivid(u_tint), a2 = vivid(u_tint2);
+            col     = k == 0 ? a1 * 0.85 : k == 1 ? mix(a1, a2, 0.4) : k == 2 ? mix(a1, vec3(1.0), 0.25) : a2 * 0.6;
+        } else
+            col = k == 0 ? vec3(0.80, 0.17, 0.07) : k == 1 ? vec3(0.94, 0.43, 0.09) : k == 2 ? vec3(0.95, 0.70, 0.18) : vec3(0.56, 0.29, 0.10);
         col *= 0.8 + 0.3 * (0.5 - 0.5 * q.y);                                  // lighter toward the tip
         col  = mix(col, col * 0.55, smoothstep(0.07, 0.0, abs(q.x) * fx) * 0.7); // midrib
         float vein = smoothstep(0.08, 0.0, abs(fract(q.y * 2.6 + abs(q.x) * 1.6) - 0.5) - 0.42);
@@ -1305,8 +1330,9 @@ vec4 fallItem(vec2 px, int i, bool blossom) {
         d          = min(d, stem);
     } else {
         d   = petalSdf(q);
-        col = mix(vec3(1.0, 0.70, 0.80), vec3(1.0, 0.93, 0.96), h2);
-        col = mix(col, vec3(0.93, 0.45, 0.60), smoothstep(0.1, -1.0, q.y) * 0.45);
+        vec3 base = u_themed == 1 ? vivid(u_tint) : vec3(0.93, 0.45, 0.60);
+        col       = u_themed == 1 ? mix(mix(base, vec3(1.0), 0.45), mix(base, vec3(1.0), 0.85), h2) : mix(vec3(1.0, 0.70, 0.80), vec3(1.0, 0.93, 0.96), h2);
+        col       = mix(col, base, smoothstep(0.1, -1.0, q.y) * 0.45);
     }
     col *= flip < 0.0 ? 0.72 : 1.0; // the back is darker
     col *= 0.82 + 0.18 * fx;
@@ -1320,11 +1346,15 @@ vec4 firefly(vec2 px, int i) {
     vec4  L    = u_alayer[i];
     float cell = L.x, size = L.y;
     vec2  p    = px - u_aoff[i];
-    vec2  id0  = floor(p / cell);
+    // a firefly strays at most 0.42 cell from its cell's center and its halo
+    // fades out within 0.23 cell, so only the 2x2 nearest cells can light p
+    vec2  id0  = floor(p / cell - 0.5);
     vec4  acc  = vec4(0.0);
     float t    = u_time;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
+    vec3  glow = u_themed == 1 ? vivid(u_tint) : vec3(0.78, 1.0, 0.30);
+    vec3  hot  = u_themed == 1 ? mix(glow, vec3(1.0), 0.75) : vec3(1.0, 1.0, 0.85);
+    for (int dy = 0; dy <= 1; dy++) {
+        for (int dx = 0; dx <= 1; dx++) {
             vec2  id  = id0 + vec2(float(dx), float(dy));
             vec2  idw = mod(id, AWRAP);
             float h   = hash12(idw + float(i) * 9.1);
@@ -1336,13 +1366,15 @@ vec4 firefly(vec2 px, int i) {
             vec2  c  = (id + 0.5) * cell + w * cell * 0.28;
             vec2  d  = p - c;
             float r2 = dot(d, d);
+            if (r2 > size * size * 84.0) // past the halo: exp(-6) and fainter
+                continue;
             float ph    = fract(t * (0.16 + h2 * 0.12) + h3);
             float blink = smoothstep(0.0, 0.1, ph) * smoothstep(0.55, 0.2, ph);
             blink       = max(blink, 0.08);
             float core  = exp(-r2 / (size * size * 0.5));
             float halo  = exp(-r2 / (size * size * 14.0)) * 0.55;
             float a     = (core * 1.6 + halo) * blink * L.z;
-            acc.rgb += vec3(0.78, 1.0, 0.30) * a + vec3(1.0, 1.0, 0.85) * core * blink * 0.8 * L.z;
+            acc.rgb += glow * a + hot * core * blink * 0.8 * L.z;
             acc.a += a * 0.3;
         }
     }
@@ -1372,7 +1404,8 @@ vec3 starfield(vec2 px) {
         float core = exp(-dot(d, d) / (r * r));
         vec2  ad   = abs(d);
         float spikes = b > 0.55 ? (exp(-ad.x / (r * 0.35)) * exp(-ad.y / (r * 5.0)) + exp(-ad.y / (r * 0.35)) * exp(-ad.x / (r * 5.0))) * 0.45 : 0.0;
-        vec3  tint   = mix(vec3(0.70, 0.80, 1.0), vec3(1.0, 0.90, 0.75), h2);
+        vec3  tint   = u_themed == 1 ? mix(mix(vivid(u_tint), vec3(1.0), 0.45), mix(vivid(u_tint2), vec3(1.0), 0.45), h2)
+                                     : mix(vec3(0.70, 0.80, 1.0), vec3(1.0, 0.90, 0.75), h2);
         acc += tint * (core + spikes) * (0.35 + b) * tw * L.z;
     }
 
@@ -1393,7 +1426,7 @@ vec3 starfield(vec2 px) {
         if (along > -3.0 * u_scale && along < len) {
             float fade = 1.0 - ts / DUR;
             float tail = pow(1.0 - clamp(along / len, 0.0, 1.0), 2.0);
-            acc += vec3(0.9, 0.95, 1.0) * exp(-perp * perp / (2.0 * u_scale * u_scale)) * tail * fade * 1.4;
+            acc += (u_themed == 1 ? mix(vivid(u_tint), vec3(1.0), 0.6) : vec3(0.9, 0.95, 1.0)) * exp(-perp * perp / (2.0 * u_scale * u_scale)) * tail * fade * 1.4;
         }
     }
     return acc;
@@ -1402,6 +1435,8 @@ vec3 starfield(vec2 px) {
 vec3 aurora(vec2 px) {
     vec2  uv  = (px - u_area.xy) / u_area.w; // in screen heights, y down
     vec3  acc = vec3(0.0);
+    if (uv.y > 0.62) // below the lowest a curtain's edge can sit (0.30 + 0.14 + 0.1 + 0.05)
+        return acc;
     float t   = u_time;
     for (int k = 0; k < 3; k++) {
         float fk    = float(k);
@@ -1412,13 +1447,16 @@ vec3 aurora(vec2 px) {
             continue;
         float edge  = smoothstep(-0.02, 0.012, above);
         float vert  = exp(-max(above, 0.0) / (0.24 + 0.1 * fk) * 2.2);
-        float rays  = 0.5 + 0.5 * fbm(vec2(x * 26.0 + t * 0.22, fk * 3.0 + t * 0.05));
-        rays *= 0.72 + 0.28 * sin(x * 85.0 + fbm(vec2(x * 6.0, t * 0.1)) * 6.0);
+        float rays  = 0.5 + 0.5 * fbm3(vec2(x * 26.0 + t * 0.22, fk * 3.0 + t * 0.05));
+        rays *= 0.72 + 0.28 * sin(x * 85.0 + fbm3(vec2(x * 6.0, t * 0.1)) * 6.0);
         float shimmer = 0.75 + 0.25 * sin(t * 0.6 + x * 5.0 + fk * 2.0);
         float I       = edge * vert * rays * shimmer * (0.9 - fk * 0.22);
-        vec3  col     = mix(vec3(0.15, 1.0, 0.55), vec3(0.2, 0.75, 1.0), smoothstep(0.0, 0.18, above));
-        col           = mix(col, vec3(0.72, 0.3, 1.0), smoothstep(0.12, 0.36, above));
-        col += vec3(0.6, 1.0, 0.7) * exp(-max(above, 0.0) * 55.0) * 0.35;
+        vec3  c0      = u_themed == 1 ? vivid(u_tint) : vec3(0.15, 1.0, 0.55);
+        vec3  c1      = u_themed == 1 ? mix(vivid(u_tint), vivid(u_tint2), 0.5) : vec3(0.2, 0.75, 1.0);
+        vec3  c2      = u_themed == 1 ? vivid(u_tint2) : vec3(0.72, 0.3, 1.0);
+        vec3  col     = mix(c0, c1, smoothstep(0.0, 0.18, above));
+        col           = mix(col, c2, smoothstep(0.12, 0.36, above));
+        col += mix(c0, vec3(1.0), 0.5) * exp(-max(above, 0.0) * 55.0) * 0.35;
         acc += col * I;
     }
     return acc * (0.45 + 0.75 * u_amount);

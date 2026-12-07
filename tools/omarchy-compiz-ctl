@@ -15,7 +15,7 @@
 #      snow, snow_layer, snow_amount, snow_wind, snow_settle,
 #      rain, rain_amount, rain_layer, wobbly, wobbly_style, workspace_motion,
 #      matrix, matrix_color, matrix_amount, matrix_layer,
-#      panel_effect, panel_duration_ms, ambient, ambient_amount, ambient_layer,
+#      panel_effect, panel_duration_ms, ambient, ambient_amount, ambient_layer, ambient_color,
 #      cursor_trail, cursor_find, firepaint, water
 #
 # `set` edits the `omarchy_compiz = { ... }` block, so the choice survives
@@ -36,7 +36,7 @@ EFFECTS="none shatter burn dust lamp decode pop glide"
 KEYS="enabled open_effect close_effect duration_ms open_duration_ms close_duration_ms burn_duration_ms
   lamp_target replace_open_animation decode_theme_colors snow snow_layer snow_amount snow_wind snow_settle
   rain rain_amount rain_layer wobbly wobbly_style workspace_motion matrix matrix_color matrix_amount
-  matrix_layer panel_effect panel_duration_ms ambient ambient_amount ambient_layer cursor_trail cursor_find
+  matrix_layer panel_effect panel_duration_ms ambient ambient_amount ambient_layer ambient_color cursor_trail cursor_find
   firepaint water follow_weather"
 
 die() {
@@ -47,7 +47,7 @@ die() {
 kind_of() {
   case "$1" in
     enabled | replace_open_animation | decode_theme_colors | snow | snow_settle | rain | wobbly | matrix | cursor_find | firepaint | water | follow_weather) echo bool ;;
-    ambient | ambient_amount | ambient_layer | cursor_trail) echo str ;;
+    ambient | ambient_amount | ambient_layer | ambient_color | cursor_trail) echo str ;;
     duration_ms | open_duration_ms | close_duration_ms | burn_duration_ms | panel_duration_ms) echo int ;;
     panel_effect | open_effect | close_effect | lamp_target | snow_layer | snow_amount | snow_wind | rain_amount | rain_layer | wobbly_style | workspace_motion | matrix_color | matrix_amount | matrix_layer) echo str ;;
     *) die "unknown key '$1'" ;;
@@ -62,6 +62,7 @@ validate() {
     ambient) [[ " none leaves blossoms fireflies stars aurora " == *" $value "* ]] || die "ambient must be none, leaves, blossoms, fireflies, stars or aurora" ;;
     ambient_amount) [[ " light normal heavy " == *" $value "* ]] || die "ambient_amount must be light, normal or heavy" ;;
     ambient_layer) [[ $value == front || $value == behind ]] || die "ambient_layer must be front or behind" ;;
+    ambient_color) [[ $value == natural || $value == theme ]] || die "ambient_color must be natural or theme" ;;
     cursor_trail) [[ $value == none || $value == sparkles ]] || die "cursor_trail must be none or sparkles" ;;
     panel_effect)
       [[ " none unfold decode pop glide " == *" $value "* ]] || die "panel_effect must be none, unfold, decode, pop or glide" ;;

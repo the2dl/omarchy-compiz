@@ -1038,6 +1038,9 @@ void CFxRenderer::drawAmbient(CRenderContext& ctx, const SAmbientParams& p) {
     glUniform4f(loc(m_ambient, "u_area"), box.x, box.y, box.w, box.h);
     glUniform1f(loc(m_ambient, "u_amount"), p.amount);
     glUniform1f(loc(m_ambient, "u_dim"), p.dim);
+    glUniform1i(loc(m_ambient, "u_themed"), p.themed ? 1 : 0);
+    glUniform3f(loc(m_ambient, "u_tint"), p.accent[0], p.accent[1], p.accent[2]);
+    glUniform3f(loc(m_ambient, "u_tint2"), p.accent2[0], p.accent2[1], p.accent2[2]);
     glUniform1f(m_ambient.scale, p.scale);
     glUniform1f(m_ambient.time, p.time);
     drawQuad(ctx, m_ambient);

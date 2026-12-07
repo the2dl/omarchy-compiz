@@ -77,6 +77,8 @@ hl.config({
 
 `omarchy-compiz-ctl` and the bar panel write their changes into that
 `omarchy_compiz = { … }` block, so keep it even if it starts out empty.
+The block can live in any `.lua` file under `~/.config/hypr` (a per-machine
+file in your dotfiles, say); the tool finds it.
 
 Put the widget on the bar:
 

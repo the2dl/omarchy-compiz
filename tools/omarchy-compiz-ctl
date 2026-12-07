@@ -18,12 +18,20 @@
 #      panel_effect, panel_duration_ms, ambient, ambient_amount, ambient_layer,
 #      cursor_trail, cursor_find, firepaint, water
 #
-# `set` edits the `omarchy_compiz = { ... }` block in looknfeel.lua (so the choice
-# survives restarts) and also applies it to the running Hyprland right away.
+# `set` edits the `omarchy_compiz = { ... }` block, so the choice survives
+# restarts, and also applies it to the running Hyprland right away. The block is
+# looked for in every ~/.config/hypr/**/*.lua; OMARCHY_COMPIZ_CONFIG overrides.
 
 set -euo pipefail
 
-CONFIG="${OMARCHY_COMPIZ_CONFIG:-$HOME/.config/hypr/looknfeel.lua}"
+# The file holding the `omarchy_compiz = {` block: wherever it lives under
+# ~/.config/hypr (looknfeel.lua usually, a per-machine file in some dotfiles).
+find_config() {
+  local f
+  f=$(grep -rlE --include='*.lua' '^[[:space:]]*omarchy_compiz[[:space:]]*=[[:space:]]*\{' "$HOME/.config/hypr" 2>/dev/null | sort | head -1 || true)
+  echo "${f:-$HOME/.config/hypr/looknfeel.lua}"
+}
+CONFIG="${OMARCHY_COMPIZ_CONFIG:-$(find_config)}"
 EFFECTS="none shatter burn lamp decode pop glide"
 KEYS="enabled open_effect close_effect duration_ms open_duration_ms close_duration_ms burn_duration_ms
   lamp_target replace_open_animation decode_theme_colors snow snow_layer snow_amount snow_wind snow_settle

@@ -725,8 +725,13 @@ static Clock::time_point                                          g_rainLast    
 
 static constexpr float CAP_MAX = 11.F; // logical px of snow on a window top
 
+// The master switch: off means everything, scenes and motion included.
+static bool fxEnabled() {
+    return cfg.enabled && cfg.enabled->value();
+}
+
 static bool snowOn() {
-    return cfg.snow && cfg.snow->value();
+    return fxEnabled() && cfg.snow && cfg.snow->value();
 }
 
 static float snowDensity() {
@@ -979,7 +984,7 @@ static SRainAmount rainAmount() {
 }
 
 static bool rainOn() {
-    return cfg.rain && cfg.rain->value();
+    return fxEnabled() && cfg.rain && cfg.rain->value();
 }
 
 static bool matrixOn();
@@ -1127,7 +1132,7 @@ class CRainElement : public IPassElement {
 // ── matrix digital rain ─────────────────────────────────────────────────────
 
 static bool matrixOn() {
-    return cfg.matrix && cfg.matrix->value();
+    return fxEnabled() && cfg.matrix && cfg.matrix->value();
 }
 
 struct SMatrixLayerDef {
@@ -1201,7 +1206,7 @@ class CMatrixElement : public IPassElement {
 // which the shader hashes modulo, so the wrap is seamless.
 
 static eAmbient ambientMode() {
-    if (!cfg.ambient)
+    if (!cfg.ambient || !fxEnabled())
         return AMBIENT_NONE;
     const auto& A = cfg.ambient->value();
     return A == "leaves" ? AMBIENT_LEAVES
@@ -1662,9 +1667,17 @@ static bool                        g_coreOwnsWobble = false, g_coreOwnsWorkspace
 static UP<SEventLoopDoLaterLock>   g_coreLater;
 static bool                        g_coreLaterFired = false;
 
+static bool wobblyActive() {
+    return fxEnabled() && cfg.wobbly->value();
+}
+
+static std::string workspaceMotion() {
+    return fxEnabled() ? cfg.workspaceMotion->value() : std::string{"off"};
+}
+
 static std::string coreLua() {
     std::string lua;
-    if (cfg.wobbly->value()) {
+    if (wobblyActive()) {
         const auto& S = cfg.wobblyStyle->value();
         const char* P = S == "subtle" ? "stiffness = 260, damping = 16, mass = 1, intensity = 0.15" :
             S == "jelly"              ? "stiffness = 120, damping = 6, mass = 1, intensity = 0.5" :
@@ -1673,7 +1686,7 @@ static std::string coreLua() {
     } else if (g_coreOwnsWobble)
         lua += "hl.config({ decoration = { wobble = { enabled = false } } }) ";
 
-    const auto& M = cfg.workspaceMotion->value();
+    const auto M = workspaceMotion();
     if (M != "off") {
         const char* SP = M == "glide" ? "stiffness = 220, damping = 30, mass = 1" : M == "jelly" ? "stiffness = 170, damping = 15, mass = 1" :
                                                                                                     "stiffness = 180, damping = 17, mass = 1";
@@ -1686,7 +1699,7 @@ static std::string coreLua() {
 
 static void applyCoreNow() {
     const std::string LUA = coreLua();
-    const bool        WS  = cfg.workspaceMotion->value() != "off";
+    const bool        WS  = workspaceMotion() != "off";
     if (LUA == g_coreApplied && WS == g_coreOwnsWorkspace)
         return;
 
@@ -1700,7 +1713,7 @@ static void applyCoreNow() {
         HyprlandAPI::invokeHyprctlCommand("eval", LUA);
     g_coreApplying      = false;
     g_coreApplied       = LUA;
-    g_coreOwnsWobble    = cfg.wobbly->value();
+    g_coreOwnsWobble    = wobblyActive();
     g_coreOwnsWorkspace = WS;
 }
 
@@ -1708,7 +1721,7 @@ static void applyCoreNow() {
 static void syncCore() {
     if (g_unloading || !g_pEventLoopManager)
         return;
-    if (coreLua() == g_coreApplied && (cfg.workspaceMotion->value() != "off") == g_coreOwnsWorkspace)
+    if (coreLua() == g_coreApplied && (workspaceMotion() != "off") == g_coreOwnsWorkspace)
         return;
     if (g_coreLater && g_coreLaterFired)
         g_coreLater.reset();
@@ -1725,7 +1738,7 @@ static void syncCore() {
 static std::unordered_map<void*, Vector2D> g_wsOffsets;
 
 static void feedWorkspaceWobble() {
-    if (cfg.workspaceMotion->value() != "jelly" || !cfg.wobbly->value()) {
+    if (workspaceMotion() != "jelly" || !wobblyActive()) {
         g_wsOffsets.clear();
         return;
     }

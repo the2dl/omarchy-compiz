@@ -14,6 +14,7 @@ Omarchy menu, or with a small command-line tool.
 |-----------|---------------------------------------------------------------------|
 | `shatter` | the pane cracks, then 3D glass shards tumble out toward you         |
 | `burn`    | a slow Compiz-style fire: flames, sparks, smoke, scorch and char    |
+| `dust`    | vaporize into thousands of wind-swept colored dust particles        |
 | `lamp`    | magic lamp / genie into the dock (bottom center) or the pointer     |
 | `decode`  | digital de-rez in your Omarchy theme colors, with a scan bar        |
 | `pop`     | shrink + defocus + fade                                             |
@@ -170,7 +171,7 @@ All of them go in the `omarchy_compiz = { … }` block.
 | `ambient_amount`         | `normal`  | `light`, `normal`, `heavy`                                    |
 | `ambient_layer`          | `behind`  | leaves, blossoms, fireflies: `behind` or `front` (stars and aurora are always behind) |
 | `water`                  | `false`   | clicking the desktop ripples the wallpaper; raindrops too in the rain |
-| `follow_weather`         | `false`   | live local weather sky (sun/moon arc, real lunar phase, clouds, fog, rain/snow) |
+| `follow_weather`         | `false`   | live local weather sky (sun/moon arc, real lunar phase, clouds, wind direction, shooting stars, fog, rain/snow) |
 | `cursor_trail`           | `none`    | `sparkles`                                                    |
 | `cursor_find`            | `false`   | shake the mouse to show the pointer                           |
 | `firepaint`              | `false`   | hold Super+Shift and move the mouse to draw fire              |

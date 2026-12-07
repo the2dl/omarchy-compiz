@@ -19,6 +19,7 @@ enum eEffect : uint8_t {
     FX_DECODE,
     FX_POP,
     FX_GLIDE,
+    FX_DUST,
     FX_UNFOLD, // panels and popups: slides out of the bar edge
     FX_COUNT,
 };

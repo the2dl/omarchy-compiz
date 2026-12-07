@@ -44,7 +44,7 @@ install: build
 	install -Dm755 $(BUILD_DIR)/$(PLUGIN) $(TARGET)
 	install -Dm755 tools/omarchy-compiz-ctl $(BIN_DIR)/omarchy-compiz-ctl
 	install -Dm755 tools/omarchy-compiz-weather $(BIN_DIR)/omarchy-compiz-weather
-	rm -rf $(WIDGET_DIR) && mkdir -p $(dir $(WIDGET_DIR)) && cp -r shell-plugin $(WIDGET_DIR)
+	mkdir -p $(WIDGET_DIR) && cp -a shell-plugin/. $(WIDGET_DIR)/
 	@echo "Installed $(TARGET)"
 
 install-menu:

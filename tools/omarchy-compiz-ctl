@@ -32,7 +32,7 @@ find_config() {
   echo "${f:-$HOME/.config/hypr/looknfeel.lua}"
 }
 CONFIG="${OMARCHY_COMPIZ_CONFIG:-$(find_config)}"
-EFFECTS="none shatter burn lamp decode pop glide"
+EFFECTS="none shatter burn dust lamp decode pop glide"
 KEYS="enabled open_effect close_effect duration_ms open_duration_ms close_duration_ms burn_duration_ms
   lamp_target replace_open_animation decode_theme_colors snow snow_layer snow_amount snow_wind snow_settle
   rain rain_amount rain_layer wobbly wobbly_style workspace_motion matrix matrix_color matrix_amount

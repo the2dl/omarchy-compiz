@@ -387,6 +387,113 @@ void main() {
 }
 )GLSL";
 
+    // ── dust: Thanos-style vaporize into wind-swept colored particles ────────
+    // A ragged FBM dissolution front sweeps across the window from upper-right
+    // toward lower-left. Pixels along the front crumble into powdery grains;
+    // behind it, three layered particle fields sample their true origin color
+    // from the window and swirl away on a turbulent breeze.
+    inline constexpr const char* DUST_FRAG = R"GLSL(
+in vec2 v_px;
+
+void main() {
+    float t     = clamp(u_t, 0.0, 1.0);
+    float s     = u_scale;
+    vec2  sz    = max(u_win.zw, vec2(1.0));
+    vec2  local = v_px - u_win.xy;
+    vec2  wuv   = local / sz;
+
+    // Dissolution front key: 0 at upper-right (crumbles first), 1 at lower-left (last)
+    float nLg = fbm(local / (115.0 * s) + u_seed * 13.0);
+    float nSm = vnoise(local / (18.0 * s) + u_seed * 5.0);
+    float key = 0.62 * (1.0 - wuv.x) + 0.16 * wuv.y + 0.22 * nLg + 0.05 * nSm;
+    float thr = t * 1.48 - 0.14;
+    float d   = key - thr;
+
+    vec4 acc = vec4(0.0);
+
+    // ── 1. Intact + crumbling edge of the window ──
+    if (wuv.x >= 0.0 && wuv.x <= 1.0 && wuv.y >= 0.0 && wuv.y <= 1.0 && d > -0.04) {
+        vec4 w = sampleWin(wuv);
+        if (w.a > 0.001) {
+            float grain = hash12(floor(local / (2.4 * s)) + u_seed * 19.0);
+            float fine  = hash12(floor(local / (1.3 * s)) + u_seed * 31.0);
+            float edge  = smoothstep(-0.02, 0.085, d + (grain - 0.5) * 0.075 + (fine - 0.5) * 0.03);
+            float rim   = smoothstep(0.09, 0.0, abs(d)) * (0.4 + 0.6 * grain) * smoothstep(0.0, 0.04, t);
+            w.rgb       = mix(w.rgb, mix(w.rgb, vec3(0.90, 0.86, 0.80) * w.a, 0.35), rim * 0.65);
+            w.rgb      += vec3(0.22, 0.20, 0.18) * rim * 0.35 * w.a;
+            acc         = w * edge;
+        }
+    }
+
+    // ── 2. Three layers of wind-swept dust particles carrying exact window colors ──
+    if (t > 0.005 && t < 0.999) {
+        float bornHere = (0.62 * (1.0 - wuv.x) + 0.16 * wuv.y + 0.12 + 0.14) / 1.48;
+
+        for (int layer = 0; layer < 3; layer++) {
+            float fl   = float(layer);
+            float cell = (layer == 0 ? 5.5 : (layer == 1 ? 9.5 : 15.5)) * s;
+            // Layer-specific wind velocity (slow fine dust -> medium grains -> fast wisps)
+            vec2  vel  = (layer == 0 ? vec2(210.0, -75.0) : (layer == 1 ? vec2(340.0, -135.0) : vec2(490.0, -205.0))) * s;
+            float slp  = (0.62 * vel.x / sz.x - 0.16 * vel.y / sz.y) / 1.48;
+            float eAge = clamp((t - bornHere) / max(1.0 + slp, 0.35), 0.0, 0.85);
+            if (eAge <= 0.002)
+                continue;
+
+            vec2 turb = vec2(vnoise(local / (70.0 * s) + vec2(fl * 7.0, t * 2.2)) - 0.5,
+                             vnoise(local / (70.0 * s) + vec2(t * 1.9, fl * 11.0)) - 0.5) * 28.0 * s * eAge;
+            vec2 back = local - vel * eAge + turb;
+            vec2 cid0 = floor(back / cell);
+
+            for (int oy = -1; oy <= 1; oy++) {
+                for (int ox = -1; ox <= 1; ox++) {
+                    vec2  cid = cid0 + vec2(float(ox), float(oy));
+                    float h1  = hash12(cid + fl * 17.3 + u_seed * 23.0);
+                    float h2  = hash12(cid * 1.7 + fl * 9.1 + 4.3);
+                    float h3  = hash12(cid * 2.3 + fl * 5.7 + 11.1);
+
+                    vec2 origLocal = (cid + 0.18 + 0.64 * vec2(h2, h3)) * cell;
+                    vec2 origUv    = origLocal / sz;
+                    if (origUv.x < 0.0 || origUv.x > 1.0 || origUv.y < 0.0 || origUv.y > 1.0)
+                        continue;
+
+                    float oKey = 0.62 * (1.0 - origUv.x) + 0.16 * origUv.y
+                               + 0.22 * vnoise(origLocal / (115.0 * s) + u_seed * 13.0) + 0.05 * h1;
+                    float born = (oKey + 0.14) / 1.48;
+                    float age  = t - born;
+                    if (age <= 0.004)
+                        continue;
+
+                    float life = 0.36 + 0.30 * h1 + 0.08 * fl;
+                    float p    = age / life;
+                    if (p >= 1.0)
+                        continue;
+
+                    // Forward-project particle with gentle swirl + per-speck variation
+                    float sw     = sin(age * (7.0 + 4.0 * h2) + h3 * 25.0) * (cell * 0.42) * p;
+                    vec2  curPos = origLocal + vel * age + vec2((h1 - 0.5) * cell * 0.55 * p, sw) - turb * (0.4 + 0.6 * p);
+                    float dist   = length(local - curPos);
+                    float rad    = (layer == 0 ? 1.6 : (layer == 1 ? 2.7 : 4.5)) * s * (0.55 + 0.75 * h2) * (1.0 - 0.55 * p);
+                    if (dist > rad * 1.5)
+                        continue;
+
+                    vec4 src = sampleWin(origUv);
+                    if (src.a <= 0.02)
+                        continue;
+
+                    float speck = 1.0 - smoothstep(rad * 0.22, rad, dist);
+                    float fade  = smoothstep(0.0, 0.08, p) * pow(1.0 - p, 1.45);
+                    vec3  rgb   = mix(src.rgb, vec3(dot(src.rgb, vec3(0.32, 0.55, 0.13))) * vec3(1.06, 1.0, 0.94), p * 0.42);
+                    float a     = speck * fade * src.a * (layer == 2 ? 0.32 : (layer == 1 ? 0.66 : 0.90));
+                    acc = vec4(rgb * a, a) + acc * (1.0 - a);
+                }
+            }
+        }
+    }
+
+    fragColor = acc;
+}
+)GLSL";
+
     // ── shatter: photorealistic 3D Voronoi glass shatter with shadows & floor ─
     // Organic Voronoi shards clustered along jagged stress faults, rendered in
     // two passes (soft 3D drop shadows + anti-aliased HD glass). Uses true
@@ -1595,6 +1702,28 @@ void main() {
                 float tw = 0.65 + 0.35 * sin(u_time * (1.2 + h2 * 2.8) + h3 * 25.0);
                 vec3  st = mix(vec3(0.75, 0.84, 1.0), vec3(1.0, 0.92, 0.78), h2);
                 stars += st * exp(-d * d / (r * r)) * tw * starFade * (k == 0 ? 0.55 : 0.95);
+            }
+            // Occasional shooting star on clear nights
+            if (clouds < 0.48) {
+                const float W  = 11.0;
+                float       k  = floor(u_time / W);
+                float       hk = hash12(vec2(k, 5.7));
+                float       ts = u_time - k * W;
+                const float D  = 0.85;
+                if (hk < 0.45 && ts < D) {
+                    vec2  start = u_area.xy + u_area.zw * vec2(0.16 + 0.68 * hash12(vec2(k, 1.3)), 0.06 + 0.28 * hash12(vec2(k, 2.9)));
+                    vec2  dir   = normalize(vec2(hash12(vec2(k, 4.1)) < 0.5 ? -1.0 : 1.0, 0.42));
+                    float len   = 180.0 * u_scale;
+                    vec2  head  = start + dir * ts * 780.0 * u_scale;
+                    vec2  rel   = v_px - head;
+                    float along = -dot(rel, dir);
+                    float perp  = abs(dot(rel, vec2(-dir.y, dir.x)));
+                    if (along > -2.0 * u_scale && along < len) {
+                        float fade = (1.0 - ts / D) * starFade;
+                        float tail = pow(1.0 - clamp(along / len, 0.0, 1.0), 2.0);
+                        stars += vec3(0.92, 0.96, 1.0) * exp(-perp * perp / (2.2 * u_scale * u_scale)) * tail * fade * 1.25;
+                    }
+                }
             }
             acc.rgb += stars;
             acc.a    = clamp(acc.a + dot(stars, vec3(0.33)) * 0.4, 0.0, 1.0);

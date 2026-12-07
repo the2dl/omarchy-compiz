@@ -191,10 +191,12 @@ def fetch_live():
         "weather_code": int(cur.get("weather_code", 0)),
         "cloud_cover": int(round(float(cur.get("cloud_cover", 0)))),
         "wind_kmh": f"{float(cur.get('wind_speed_10m', 8.0)):.1f}",
+        "wind_dir": f"{float(cur.get('wind_direction_10m', 270.0)):.0f}",
         "is_day": int(cur.get("is_day", 1)),
         "sunrise_min": sunrise_min,
         "sunset_min": sunset_min,
         "demo_min": -1,
+        "mode": "live",
         "fetched_at": int(time.time()),
     }
     write_state(state)
@@ -227,10 +229,12 @@ def apply_demo(mode):
         "weather_code": code,
         "cloud_cover": clouds,
         "wind_kmh": f"{wind:.1f}",
+        "wind_dir": "270",
         "is_day": is_day,
         "sunrise_min": sr,
         "sunset_min": ss,
         "demo_min": dmin,
+        "mode": mode,
         "fetched_at": int(time.time()) + 86400,  # hold demo until live refresh
     }
     write_state(state)
@@ -255,6 +259,16 @@ def format_status(st):
 
 def main():
     args = sys.argv[1:]
+    if "--status-json" in args:
+        st = read_state()
+        if not st:
+            try:
+                st = fetch_live()
+            except Exception:
+                pass
+        mode = st.get("mode", "live") if st else "live"
+        print(json.dumps({"mode": mode, "summary": format_status(st)}))
+        return
     if "--status" in args:
         st = read_state()
         if not st:

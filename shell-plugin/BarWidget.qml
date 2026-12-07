@@ -23,6 +23,7 @@ Panel {
   readonly property string ctl: Quickshell.env("HOME") + "/.local/bin/omarchy-compiz-ctl"
   readonly property string weatherBin: Quickshell.env("HOME") + "/.local/bin/omarchy-compiz-weather"
   property string weatherSummary: ""
+  property string weatherMode: "live"
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color background: bar ? bar.background : Commons.Color.background
@@ -43,8 +44,8 @@ Panel {
   property var fx: ({})   // only known keys with valid values (see accept())
 
   readonly property var choices: ({
-    open_effect: ["none", "pop", "glide", "decode", "shatter", "burn", "lamp"],
-    close_effect: ["none", "pop", "glide", "decode", "shatter", "burn", "lamp"],
+    open_effect: ["none", "pop", "glide", "decode", "shatter", "burn", "dust", "lamp"],
+    close_effect: ["none", "pop", "glide", "decode", "shatter", "burn", "dust", "lamp"],
     panel_effect: ["none", "unfold", "decode", "pop", "glide"],
     wobbly_style: ["subtle", "classic", "jelly"],
     workspace_motion: ["off", "glide", "bounce", "jelly"],
@@ -96,11 +97,16 @@ Panel {
 
   Process {
     id: weatherProc
-    command: [root.weatherBin, "--status"]
+    command: [root.weatherBin, "--status-json"]
     stdout: StdioCollector {
       onStreamFinished: {
-        var s = text.trim()
-        if (s !== "") root.weatherSummary = s
+        try {
+          var parsed = JSON.parse(text.trim())
+          if (parsed && typeof parsed.summary === "string" && parsed.summary !== "")
+            root.weatherSummary = parsed.summary
+          if (parsed && typeof parsed.mode === "string" && parsed.mode !== "")
+            root.weatherMode = parsed.mode
+        } catch (e) {}
       }
     }
   }
@@ -161,6 +167,7 @@ Panel {
     case "wobble": return [{ value: "off", label: strings.t("off") }].concat(opts(choices.wobbly_style, "wobbly"))
     case "workspace_motion": return [{ value: "off", label: strings.t("off") }].concat(opts(["glide", "bounce", "jelly"], "workspace"))
     case "desktop": return [{ value: "off", label: strings.t("off") }].concat(opts(["snow", "rain", "matrix", "leaves", "blossoms", "fireflies", "stars", "aurora"], "desktop"))
+    case "weather_preview": return opts(["live", "sunrise", "sunny", "cloudy", "sunset", "night", "fog", "rain", "storm", "snow"], "weather")
     case "ambient_amount": return opts(choices.ambient_amount, "amount")
     case "ambient_layer": return opts(choices.ambient_layer, "layer")
     case "snow_amount": case "rain_amount": case "matrix_amount": return opts(choices[key], "amount")
@@ -176,6 +183,7 @@ Panel {
     case "speed": return speed
     case "wobble": return wobble
     case "desktop": return desktop
+    case "weather_preview": return weatherMode
     case "open_effect": return val(key, "pop")
     case "close_effect": return val(key, "shatter")
     case "panel_effect": return val(key, "unfold")
@@ -191,6 +199,11 @@ Panel {
     case "desktop":
       set("follow_weather", false, "snow", v === "snow", "rain", v === "rain", "matrix", v === "matrix",
           "ambient", ["leaves", "blossoms", "fireflies", "stars", "aurora"].indexOf(v) >= 0 ? v : "none")
+      break
+    case "weather_preview":
+      weatherMode = v
+      Quickshell.execDetached([root.weatherBin, "--demo", v])
+      refreshLater.restart()
       break
     case "workspace_motion":
       // jelly lands with a wobble, so it needs wobbly windows on
@@ -218,6 +231,7 @@ Panel {
     if ("panel_effect" in fx) rows.push("panel_effect")
     rows.push("speed", "wobble", "workspace_motion")
     if ("follow_weather" in fx) rows.push("follow_weather")
+    if (followWeather) rows.push("weather_preview")
     rows.push("desktop")
     if (!followWeather) rows = rows.concat(weatherRows)
     if ("water" in fx) rows = rows.concat(["water", "sparkles", "cursor_find", "firepaint"])
@@ -577,6 +591,7 @@ Panel {
               SectionTitle { text: strings.t("section.desktop") }
 
               SwitchRow { rowKey: "follow_weather"; visible: "follow_weather" in root.fx; label: strings.t("row.follow_weather"); hint: strings.t("hint.follow_weather") }
+              DropdownRow { rowKey: "weather_preview"; visible: root.followWeather; label: strings.t("row.weather_preview"); hint: strings.t("hint.weather_preview") }
               Txt {
                 visible: root.followWeather && root.weatherSummary !== ""
                 width: parent.width - root.rowInset * 2

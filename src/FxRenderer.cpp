@@ -37,6 +37,8 @@ eEffect parseEffect(const std::string& raw) {
         return FX_POP;
     if (s == "glide")
         return FX_GLIDE;
+    if (s == "dust" || s == "vaporize" || s == "disintegrate" || s == "snap")
+        return FX_DUST;
     if (s == "unfold")
         return FX_UNFOLD;
     return FX_NONE;
@@ -68,6 +70,14 @@ CBox effectDestBox(eEffect effect, const CBox& win, const CBox& whole, float sca
             CBox b = win;
             b.h += 48.0 * scale + 2.0;
             return b;
+        }
+        case FX_DUST: {
+            CBox b = win;
+            b.w += std::max(0.55 * win.w, 340.0 * scale);
+            const double up = std::max(0.24 * win.h, 160.0 * scale);
+            b.y -= up;
+            b.h += up + 40.0 * scale;
+            return b.intersection(whole);
         }
         default: return win;
     }
@@ -524,6 +534,7 @@ bool CFxRenderer::ensureInit() {
     ok &= build(m_programs[FX_DECODE], Shaders::QUAD_VERT, WRAP(Shaders::DECODE_FRAG));
     ok &= build(m_programs[FX_BURN], Shaders::QUAD_VERT, WRAP(Shaders::BURN_FRAG));
     ok &= build(m_programs[FX_LAMP], Shaders::QUAD_VERT, WRAP(Shaders::LAMP_FRAG));
+    ok &= build(m_programs[FX_DUST], Shaders::QUAD_VERT, WRAP(Shaders::DUST_FRAG));
     ok &= build(m_programs[FX_SHATTER], Shaders::SHATTER_VERT, WRAP(Shaders::SHATTER_FRAG));
     ok &= build(m_snow, Shaders::QUAD_VERT, COMMON + Shaders::SNOW_FRAG);
     ok &= build(m_cap, Shaders::QUAD_VERT, COMMON + Shaders::CAP_FRAG);

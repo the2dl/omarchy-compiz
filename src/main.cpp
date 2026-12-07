@@ -113,12 +113,14 @@ static float openDuration() {
     return sc<float>(V > 0 ? V : cfg.durationMs->value());
 }
 
-// Fire and glass shatter need more breathing room than pop/glide.
+// Fire, shatter and vaporize need more breathing room than pop/glide.
 static float durationFor(eEffect effect, float base) {
     if (effect == FX_BURN && cfg.burnDurationMs->value() > 0)
         return sc<float>(cfg.burnDurationMs->value());
     if (effect == FX_SHATTER)
         return base * 1.9F;
+    if (effect == FX_DUST)
+        return base * 1.45F;
     return base;
 }
 
@@ -334,6 +336,15 @@ class CFxOpenTransformer : public IWindowTransformer {
             CBox b = currentBox;
             b.h += 50.0;
             return b;
+        }
+
+        if (m_effect == FX_DUST) {
+            CBox b = currentBox;
+            b.w += std::max(0.55 * currentBox.w, 340.0);
+            const double up = std::max(0.24 * currentBox.h, 160.0);
+            b.y -= up;
+            b.h += up + 40.0;
+            return M ? b.intersection(CBox{{}, M->m_size}) : b;
         }
 
         return currentBox;
@@ -802,10 +813,11 @@ static bool fxEnabled() {
     return cfg.enabled && cfg.enabled->value();
 }
 
-static bool followWeatherOn();
+static bool        followWeatherOn();
 static std::string liveSnowKind();
 static std::string liveRainKind();
 static std::string liveSnowWind();
+static float       liveWindSign();
 
 static bool snowOn() {
     return (fxEnabled() && cfg.snow && cfg.snow->value()) || (followWeatherOn() && !liveSnowKind().empty());
@@ -840,7 +852,8 @@ static float snowWindAt(float t) {
     if (effectiveSnowAmount() == "blizzard")
         base *= 2.F, gust *= 1.6F;
     const float G = 0.55F * std::sin(t * 0.11F) + 0.3F * std::sin(t * 0.29F + 1.7F) + 0.15F * std::sin(t * 0.83F + 4.1F);
-    return base + gust * G;
+    const float S = followWeatherOn() ? liveWindSign() : 1.F;
+    return (base + gust * G) * S;
 }
 
 static bool snowMonitorPaused(PHLMONITOR m) {
@@ -1065,13 +1078,14 @@ static SRainAmount rainAmount() {
         if (!K.empty())
             A = K;
     }
+    const float S = followWeatherOn() ? liveWindSign() : 1.F;
     if (A == "drizzle")
-        return {0.18F, 0.75F, 0.6F, 0.04F, 0.F, false};
+        return {0.18F, 0.75F, 0.6F, 0.04F * S, 0.F, false};
     if (A == "downpour")
-        return {0.60F, 1.15F, 1.15F, 0.16F, 0.10F, false};
+        return {0.60F, 1.15F, 1.15F, 0.16F * S, 0.10F, false};
     if (A == "storm")
-        return {0.72F, 1.25F, 1.2F, 0.26F, 0.14F, true};
-    return {0.35F, 1.F, 1.F, 0.10F, 0.05F, false};
+        return {0.72F, 1.25F, 1.2F, 0.26F * S, 0.14F, true};
+    return {0.35F, 1.F, 1.F, 0.10F * S, 0.05F, false};
 }
 
 static bool rainOn() {
@@ -1417,6 +1431,7 @@ struct SLiveWeather {
     int     weatherCode = 0;
     float   cloudCover  = 0.25F; // 0..1
     float   windKmh     = 10.F;
+    float   windDirDeg  = 270.F; // meteorological degrees (270 = west -> blows right)
     int     sunriseMin  = 390;   // minutes from local midnight
     int     sunsetMin   = 1110;
     int     demoMin     = -1;    // >= 0 overrides local clock for --demo presets
@@ -1425,13 +1440,20 @@ struct SLiveWeather {
 };
 
 static SLiveWeather                    g_liveWeather;
-static std::filesystem::file_time_type g_weatherMtime{};
+static std::filesystem::file_time_type g_weatherMtime{}, g_locMtime{};
+static bool                            g_locChecked = false, g_locExisted = false;
 static Clock::time_point               g_lastWeatherCheck{}, g_lastWeatherSpawn{}, g_skyLast = Clock::now();
-static double                          g_cloudOff  = 0.0;
+static double                          g_cloudOff   = 0.0;
 static pid_t                           g_weatherPid = -1;
 
 static bool followWeatherOn() {
     return fxEnabled() && cfg.followWeather && cfg.followWeather->value();
+}
+
+// Meteorological wind_direction_10m is where wind comes FROM (270° = west -> blows +X right).
+static float liveWindSign() {
+    const float X = -std::sin(g_liveWeather.windDirDeg * 0.0174532925F);
+    return X < -0.15F ? -1.F : 1.F;
 }
 
 static std::string liveRainKind() {
@@ -1563,6 +1585,8 @@ static void liveWeatherPoll() {
                     w.cloudCover = std::clamp(std::stof(V) / 100.F, 0.F, 1.F);
                 else if (K == "wind_kmh")
                     w.windKmh = std::clamp(std::stof(V), 0.F, 120.F);
+                else if (K == "wind_dir")
+                    w.windDirDeg = std::stof(V);
                 else if (K == "sunrise_min")
                     w.sunriseMin = std::stoi(V);
                 else if (K == "sunset_min")
@@ -1578,9 +1602,28 @@ static void liveWeatherPoll() {
         g_weatherMtime = WRITE;
     }
 
+    // Watch Omarchy's location setting: if the user switches cities in the
+    // Weather panel, refresh immediately instead of waiting 10 minutes.
+    bool locChanged = false;
+    {
+        const std::filesystem::path LOC = std::filesystem::path(HOME) / ".local/state/omarchy/settings/weather.json";
+        std::error_code             lec;
+        const bool                  EX  = std::filesystem::exists(LOC, lec);
+        const auto                  LMT = EX ? std::filesystem::last_write_time(LOC, lec) : std::filesystem::file_time_type{};
+        if (!g_locChecked) {
+            g_locChecked = true;
+            g_locExisted = EX;
+            g_locMtime   = LMT;
+        } else if (EX != g_locExisted || (EX && LMT != g_locMtime)) {
+            g_locExisted = EX;
+            g_locMtime   = LMT;
+            locChanged   = true;
+        }
+    }
+
     const int64_t NOW_EPOCH = sc<int64_t>(std::time(nullptr));
-    const bool    STALE     = !g_liveWeather.loaded || (NOW_EPOCH - g_liveWeather.fetchedAt) > 600;
-    if (STALE && g_weatherPid <= 0 && (g_lastWeatherSpawn == Clock::time_point{} || NOW - g_lastWeatherSpawn > std::chrono::seconds(30)))
+    const bool    STALE     = locChanged || !g_liveWeather.loaded || (NOW_EPOCH - g_liveWeather.fetchedAt) > 600;
+    if (STALE && g_weatherPid <= 0 && (locChanged || g_lastWeatherSpawn == Clock::time_point{} || NOW - g_lastWeatherSpawn > std::chrono::seconds(30)))
         spawnWeatherRefresh();
 }
 
@@ -1588,7 +1631,8 @@ static void skyStep() {
     const auto  NOW = Clock::now();
     const float DT  = std::clamp(std::chrono::duration<float>(NOW - g_skyLast).count(), 0.F, 0.1F);
     g_skyLast       = NOW;
-    g_cloudOff      = std::fmod(g_cloudOff + (0.010 + g_liveWeather.windKmh * 0.0016) * DT, 10000.0);
+    const float DIR = liveWindSign();
+    g_cloudOff      = std::fmod(g_cloudOff + DIR * (0.010 + g_liveWeather.windKmh * 0.0016) * DT, 10000.0);
 }
 
 static SSkyParams buildSkyParams(PHLMONITOR m) {
@@ -2521,7 +2565,7 @@ static SP<CEventLoopTimer>  g_syncTimer;
 static std::expected<void, std::string> validateEffect(const Config::STRING& s) {
     if (s == "none" || s == "off" || (parseEffect(s) != FX_NONE && parseEffect(s) != FX_UNFOLD))
         return {};
-    return std::unexpected("omarchy_compiz: unknown effect '" + s + "' (use none, shatter, burn, lamp, decode, pop, glide)");
+    return std::unexpected("omarchy_compiz: unknown effect '" + s + "' (use none, shatter, burn, dust, lamp, decode, pop, glide)");
 }
 
 APICALL EXPORT std::string PLUGIN_API_VERSION() {
@@ -2541,9 +2585,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     using namespace Config::Values;
     cfg.enabled     = makeShared<CBoolValue>("plugin:omarchy_compiz:enabled", "enable omarchy-compiz window effects", true);
-    cfg.openEffect  = makeShared<CStringValue>("plugin:omarchy_compiz:open_effect", "open effect: none, decode, pop, glide, burn, shatter, lamp", "pop",
+    cfg.openEffect  = makeShared<CStringValue>("plugin:omarchy_compiz:open_effect", "open effect: none, decode, pop, glide, burn, dust, shatter, lamp", "pop",
                                               SStringValueOptions{.validator = validateEffect});
-    cfg.closeEffect = makeShared<CStringValue>("plugin:omarchy_compiz:close_effect", "close effect: none, shatter, burn, lamp, decode, pop, glide", "shatter",
+    cfg.closeEffect = makeShared<CStringValue>("plugin:omarchy_compiz:close_effect", "close effect: none, shatter, burn, dust, lamp, decode, pop, glide", "shatter",
                                                SStringValueOptions{.validator = validateEffect});
     cfg.durationMs  = makeShared<CIntValue>("plugin:omarchy_compiz:duration_ms", "default effect duration in ms", 550, SIntValueOptions{.min = 50, .max = 5000});
     cfg.openDurationMs =
@@ -2663,7 +2707,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         nullptr);
     g_pEventLoopManager->addTimer(g_syncTimer);
 
-    return {"omarchy-compiz", "Compiz-style window effects, desktop scenes and pointer effects", "the2dl", "1.0.1"};
+    return {"omarchy-compiz", "Compiz-style window effects, desktop scenes and pointer effects", "the2dl", "1.1.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

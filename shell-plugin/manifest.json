@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "omarchy-compiz",
+  "name": "Window Effects",
+  "version": "1.0.0",
+  "author": "the2dl",
+  "license": "MIT",
+  "description": "Controls the omarchy-compiz Hyprland plugin: window open/close effects, bar panel effects, desktop scenes (snow, rain, matrix, leaves, blossoms, fireflies, stars, aurora), water ripples, pointer effects, wobbly windows and workspace motion",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Window Effects",
+    "description": "Compiz-style effects, desktop scenes and wobble, right from the bar",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

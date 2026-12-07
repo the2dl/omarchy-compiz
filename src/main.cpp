@@ -15,10 +15,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <random>
 #include <filesystem>
 #include <fstream>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unordered_map>
+
+extern char** environ;
 
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/Compositor.hpp>
@@ -97,6 +102,7 @@ static struct {
     SP<Config::Values::CBoolValue>   cursorFind;
     SP<Config::Values::CBoolValue>   firepaint;
     SP<Config::Values::CBoolValue>   water;
+    SP<Config::Values::CBoolValue>   followWeather;
     SP<Config::Values::CIntValue>    panelDurationMs;
 } cfg;
 
@@ -107,10 +113,12 @@ static float openDuration() {
     return sc<float>(V > 0 ? V : cfg.durationMs->value());
 }
 
-// Fire is meant to be a slow burn: it has its own duration.
+// Fire and glass shatter need more breathing room than pop/glide.
 static float durationFor(eEffect effect, float base) {
     if (effect == FX_BURN && cfg.burnDurationMs->value() > 0)
         return sc<float>(cfg.burnDurationMs->value());
+    if (effect == FX_SHATTER)
+        return base * 1.9F;
     return base;
 }
 
@@ -237,6 +245,11 @@ static float randomSeed() {
     return U(rng);
 }
 
+static uint64_t nextMeshId() {
+    static uint64_t id = 0;
+    return ++id;
+}
+
 static bool skipWindow(PHLWINDOW w) {
     return !w || w->backend().traits().suggestsNoBorder || w->m_ruleApplicator->noAnim().valueOrDefault();
 }
@@ -269,7 +282,8 @@ class CFxOpenTransformer : public IWindowTransformer {
 
         if (const auto W = m_window.lock(); W && effect == FX_SHATTER) {
             const auto BOX = W->getFullWindowBoundingBox();
-            m_mesh         = makeShatterMesh(sc<float>(BOX.w / std::max(1.0, BOX.h)), m_seed);
+            m_mesh         = makeShatterMesh(sc<float>(BOX.w / std::max(1.0, BOX.h)), {0.5, 0.5}, m_seed);
+            m_meshId       = nextMeshId();
         }
     }
 
@@ -371,6 +385,7 @@ class CFxOpenTransformer : public IWindowTransformer {
         p.target = lampTarget(MON) * SCALE - CANVAS.pos();
         p.impact = {0.5, 0.5};
         p.mesh   = &m_mesh;
+        p.meshId = m_meshId;
         applyTheme(p);
 
         g_pFxRenderer->draw(ctx, in.framebuffer->getTexture(), p);
@@ -386,6 +401,7 @@ class CFxOpenTransformer : public IWindowTransformer {
     bool               m_done   = false;
     Clock::time_point  m_start;
     std::vector<float> m_mesh;
+    uint64_t           m_meshId = 0;
 };
 
 static std::vector<PHLWINDOWREF> g_openWindows;
@@ -484,23 +500,80 @@ struct SCloseFx {
     float              durMs = 500.F;
     float              seed  = 0.F;
     std::vector<float> mesh;
+    uint64_t           meshId = 0;
     SP<ITexture>       content;
     CBox               contentBox; // main window box, monitor-local logical
     float              round = 0.F, roundPow = 2.F;
 };
 
+struct SHeldSibling {
+    PHLWINDOWREF      window;
+    Vector2D          holdPos, holdSize;
+    Clock::time_point started, releaseAt;
+};
+
 static std::vector<SPendingClose> g_pendingClose;
 static std::vector<SCloseFx>      g_closeFx;
+static std::vector<SHeldSibling>  g_heldSiblings;
+
+static bool holdSiblingsStep() {
+    if (g_heldSiblings.empty())
+        return false;
+
+    const auto NOW = Clock::now();
+    std::erase_if(g_heldSiblings, [&](const SHeldSibling& h) {
+        const auto W = h.window.lock();
+        if (!W || !W->mapped() || W->isHidden() || W->isFloating() || NOW >= h.releaseAt)
+            return true;
+        auto& PA = W->positionAnimation();
+        auto& SA = W->sizeAnimation();
+        if (!PA || !SA)
+            return true;
+        const bool MOVED = (PA->goal() - h.holdPos).size() > 1.0 || (SA->goal() - h.holdSize).size() > 1.0;
+        if (!MOVED)
+            return NOW - h.started > std::chrono::milliseconds(80);
+        PA->setValue(h.holdPos);
+        SA->setValue(h.holdSize);
+        if (const auto M = W->m_monitor.lock())
+            g_pHyprRenderer->damageMonitor(M);
+        return false;
+    });
+    return !g_heldSiblings.empty();
+}
 
 static void                       onWindowClose(PHLWINDOW w) {
     if (!cfg.enabled->value() || skipWindow(w))
         return;
-    if (parseEffect(cfg.closeEffect->value()) == FX_NONE)
+    const auto EFFECT = parseEffect(cfg.closeEffect->value());
+    if (EFFECT == FX_NONE)
         return;
 
     const auto MON = w->m_monitor.lock();
     if (!MON)
         return;
+
+    // Briefly hold tiled siblings on the same workspace at their pre-close
+    // geometry so they don't immediately expand across the closing window
+    // and visually bury the close effect.
+    if (!w->isFloating() && w->m_workspace) {
+        const auto  NOW    = Clock::now();
+        const float DUR_MS = durationFor(EFFECT, closeDuration());
+        const int   HOLD   = sc<int>(std::clamp(DUR_MS * 0.45F, 260.F, 520.F));
+        for (const auto& sib : Desktop::windowState()->windows()) {
+            if (!sib || sib == w || !sib->mapped() || sib->isHidden() || sib->isFloating() || sib->m_workspace != w->m_workspace)
+                continue;
+            const auto POS  = sib->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+            const auto SIZE = sib->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+            std::erase_if(g_heldSiblings, [&](const SHeldSibling& h) { return h.window.lock() == sib; });
+            g_heldSiblings.push_back(SHeldSibling{
+                .window    = sib,
+                .holdPos   = POS,
+                .holdSize  = SIZE,
+                .started   = NOW,
+                .releaseAt = NOW + std::chrono::milliseconds(HOLD),
+            });
+        }
+    }
 
     SP<ITexture> content;
     if (!surfaceTexture(w)) {
@@ -580,15 +653,13 @@ static void claimPendingCloses() {
         fx.round     = P.round;
         fx.roundPow  = P.roundPow;
 
-        // shatter from the cursor if it is on the window, else off-center
-        const Vector2D REL = (P.cursor - P.fullBox.pos()) / Vector2D{std::max(1.0, P.fullBox.w), std::max(1.0, P.fullBox.h)};
-        if (REL.x > 0.0 && REL.x < 1.0 && REL.y > 0.0 && REL.y < 1.0)
-            fx.impact = {std::clamp(REL.x, 0.1, 0.9), std::clamp(REL.y, 0.1, 0.9)};
-        else
-            fx.impact = {0.35 + 0.3 * fx.seed, 0.4 + 0.2 * randomSeed()};
+        // shatter top-down from the upper-middle of the window
+        fx.impact = {0.5 + (fx.seed - 0.5) * 0.14, 0.24 + (randomSeed() - 0.5) * 0.10};
 
-        if (EFFECT == FX_SHATTER)
-            fx.mesh = makeShatterMesh(sc<float>(fx.box.w / std::max(1.0, fx.box.h)), fx.seed);
+        if (EFFECT == FX_SHATTER) {
+            fx.mesh   = makeShatterMesh(sc<float>(fx.box.w / std::max(1.0, fx.box.h)), fx.impact, fx.seed);
+            fx.meshId = nextMeshId();
+        }
 
         g_closeFx.emplace_back(std::move(fx));
         g_pHyprRenderer->damageMonitor(MON);
@@ -639,6 +710,7 @@ class CFxCloseElement : public IPassElement {
             p.target = fx.target * SCALE;
             p.impact = fx.impact;
             p.mesh   = &fx.mesh;
+            p.meshId = fx.meshId;
             applyTheme(p);
 
             if (fx.content) {
@@ -730,28 +802,42 @@ static bool fxEnabled() {
     return cfg.enabled && cfg.enabled->value();
 }
 
+static bool followWeatherOn();
+static std::string liveSnowKind();
+static std::string liveRainKind();
+static std::string liveSnowWind();
+
 static bool snowOn() {
-    return fxEnabled() && cfg.snow && cfg.snow->value();
+    return (fxEnabled() && cfg.snow && cfg.snow->value()) || (followWeatherOn() && !liveSnowKind().empty());
+}
+
+static std::string effectiveSnowAmount() {
+    if (followWeatherOn()) {
+        const auto K = liveSnowKind();
+        if (!K.empty())
+            return K;
+    }
+    return cfg.snowAmount->value();
 }
 
 static float snowDensity() {
-    const auto& A = cfg.snowAmount->value();
+    const auto A = effectiveSnowAmount();
     return A == "light" ? 0.22F : A == "heavy" ? 0.62F : A == "blizzard" ? 0.88F : 0.40F;
 }
 
 static float snowSpeedK() {
-    return cfg.snowAmount->value() == "blizzard" ? 1.55F : 1.F;
+    return effectiveSnowAmount() == "blizzard" ? 1.55F : 1.F;
 }
 
 // px/s, gusting
 static float snowWindAt(float t) {
-    const auto& W    = cfg.snowWind->value();
-    float       base = 6.F, gust = 10.F;
+    const std::string W = followWeatherOn() ? liveSnowWind() : cfg.snowWind->value();
+    float             base = 6.F, gust = 10.F;
     if (W == "calm")
         base = 0.F, gust = 4.F;
     else if (W == "windy")
         base = 45.F, gust = 55.F;
-    if (cfg.snowAmount->value() == "blizzard")
+    if (effectiveSnowAmount() == "blizzard")
         base *= 2.F, gust *= 1.6F;
     const float G = 0.55F * std::sin(t * 0.11F) + 0.3F * std::sin(t * 0.29F + 1.7F) + 0.15F * std::sin(t * 0.83F + 4.1F);
     return base + gust * G;
@@ -973,7 +1059,12 @@ struct SRainAmount {
 };
 
 static SRainAmount rainAmount() {
-    const auto& A = cfg.rainAmount->value();
+    std::string A = cfg.rainAmount->value();
+    if (followWeatherOn()) {
+        const auto K = liveRainKind();
+        if (!K.empty())
+            A = K;
+    }
     if (A == "drizzle")
         return {0.18F, 0.75F, 0.6F, 0.04F, 0.F, false};
     if (A == "downpour")
@@ -984,14 +1075,14 @@ static SRainAmount rainAmount() {
 }
 
 static bool rainOn() {
-    return fxEnabled() && cfg.rain && cfg.rain->value();
+    return (fxEnabled() && cfg.rain && cfg.rain->value()) || (followWeatherOn() && !liveRainKind().empty());
 }
 
 static bool matrixOn();
 static bool ambientOn();
 static bool waterOn();
 static bool weatherOn() {
-    return snowOn() || rainOn() || matrixOn() || ambientOn();
+    return snowOn() || rainOn() || matrixOn() || ambientOn() || followWeatherOn();
 }
 
 struct SRainMon {
@@ -1314,6 +1405,289 @@ class CAmbientElement : public IPassElement {
   private:
     PHLMONITORREF m_monitor;
     bool          m_behind = true;
+};
+
+// ── live weather ("follow_weather") ─────────────────────────────────────────
+//
+// Reads cached Open-Meteo conditions from ~/.cache/omarchy-compiz/weather.state
+// (refreshed asynchronously via ~/.local/bin/omarchy-compiz-weather every 10 min)
+// and computes real-time sun/moon arcs and lunar phase from the local clock.
+
+struct SLiveWeather {
+    int     weatherCode = 0;
+    float   cloudCover  = 0.25F; // 0..1
+    float   windKmh     = 10.F;
+    int     sunriseMin  = 390;   // minutes from local midnight
+    int     sunsetMin   = 1110;
+    int     demoMin     = -1;    // >= 0 overrides local clock for --demo presets
+    int64_t fetchedAt   = 0;
+    bool    loaded      = false;
+};
+
+static SLiveWeather                    g_liveWeather;
+static std::filesystem::file_time_type g_weatherMtime{};
+static Clock::time_point               g_lastWeatherCheck{}, g_lastWeatherSpawn{}, g_skyLast = Clock::now();
+static double                          g_cloudOff  = 0.0;
+static pid_t                           g_weatherPid = -1;
+
+static bool followWeatherOn() {
+    return fxEnabled() && cfg.followWeather && cfg.followWeather->value();
+}
+
+static std::string liveRainKind() {
+    const int C = g_liveWeather.weatherCode;
+    if (C >= 95 && C <= 99)
+        return "storm";
+    if (C == 65 || C == 67 || C == 82)
+        return "downpour";
+    if (C == 61 || C == 63 || C == 66 || C == 80 || C == 81)
+        return "rain";
+    if (C >= 51 && C <= 57)
+        return "drizzle";
+    return "";
+}
+
+static std::string liveSnowKind() {
+    const int C = g_liveWeather.weatherCode;
+    if (C == 75 || C == 86)
+        return g_liveWeather.windKmh >= 32.F ? "blizzard" : "heavy";
+    if (C == 73 || C == 85)
+        return "normal";
+    if (C == 71 || C == 77)
+        return "light";
+    return "";
+}
+
+static std::string liveSnowWind() {
+    if (g_liveWeather.windKmh >= 28.F)
+        return "windy";
+    if (g_liveWeather.windKmh >= 10.F)
+        return "breezy";
+    return "calm";
+}
+
+static float liveFog() {
+    const int C = g_liveWeather.weatherCode;
+    if (C == 45 || C == 48)
+        return 0.78F;
+    if (!liveRainKind().empty())
+        return liveRainKind() == "storm" ? 0.22F : 0.14F;
+    if (!liveSnowKind().empty())
+        return 0.18F;
+    return 0.F;
+}
+
+static float liveStorm() {
+    const int C = g_liveWeather.weatherCode;
+    if (C >= 95 && C <= 99)
+        return 0.95F;
+    if (C == 65 || C == 67 || C == 82)
+        return 0.55F;
+    if (C == 61 || C == 63 || C == 66 || C == 80 || C == 81 || C == 75 || C == 86)
+        return 0.35F;
+    if ((C >= 51 && C <= 57) || C == 71 || C == 73 || C == 77 || C == 85)
+        return 0.22F;
+    return 0.F;
+}
+
+static float liveClouds() {
+    float     c = std::clamp(g_liveWeather.cloudCover, 0.F, 1.F);
+    const int W = g_liveWeather.weatherCode;
+    if (W >= 95 && W <= 99)
+        c = std::max(c, 0.96F);
+    else if (!liveRainKind().empty())
+        c = std::max(c, liveRainKind() == "drizzle" ? 0.72F : 0.85F);
+    else if (!liveSnowKind().empty())
+        c = std::max(c, 0.78F);
+    else if (W == 3)
+        c = std::max(c, 0.82F);
+    else if (W == 2)
+        c = std::max(c, 0.40F);
+    return c;
+}
+
+static void spawnWeatherRefresh() {
+    if (g_weatherPid > 0)
+        return;
+    const char* HOME = getenv("HOME");
+    if (!HOME)
+        return;
+    const std::string BIN = std::string(HOME) + "/.local/bin/omarchy-compiz-weather";
+    if (!std::filesystem::exists(BIN))
+        return;
+
+    std::string binCopy = BIN;
+    char*       argv[]  = {binCopy.data(), nullptr};
+    pid_t       pid     = -1;
+    if (posix_spawn(&pid, BIN.c_str(), nullptr, nullptr, argv, environ) == 0) {
+        g_weatherPid       = pid;
+        g_lastWeatherSpawn = Clock::now();
+    }
+}
+
+static void liveWeatherPoll() {
+    if (g_weatherPid > 0) {
+        int status = 0;
+        if (waitpid(g_weatherPid, &status, WNOHANG) != 0)
+            g_weatherPid = -1;
+    }
+
+    if (!followWeatherOn())
+        return;
+
+    const auto NOW = Clock::now();
+    if (g_liveWeather.loaded && NOW - g_lastWeatherCheck < std::chrono::seconds(2))
+        return;
+    g_lastWeatherCheck = NOW;
+
+    const char* HOME = getenv("HOME");
+    if (!HOME)
+        return;
+    const std::filesystem::path PATH = std::filesystem::path(HOME) / ".cache/omarchy-compiz/weather.state";
+
+    std::error_code ec;
+    const auto      WRITE = std::filesystem::last_write_time(PATH, ec);
+    if (!ec && (!g_liveWeather.loaded || WRITE != g_weatherMtime)) {
+        std::ifstream in(PATH);
+        SLiveWeather  w;
+        for (std::string line; std::getline(in, line);) {
+            const auto EQ = line.find('=');
+            if (EQ == std::string::npos || line.starts_with('#'))
+                continue;
+            const std::string K = line.substr(0, EQ);
+            const std::string V = line.substr(EQ + 1);
+            try {
+                if (K == "weather_code")
+                    w.weatherCode = std::stoi(V);
+                else if (K == "cloud_cover")
+                    w.cloudCover = std::clamp(std::stof(V) / 100.F, 0.F, 1.F);
+                else if (K == "wind_kmh")
+                    w.windKmh = std::clamp(std::stof(V), 0.F, 120.F);
+                else if (K == "sunrise_min")
+                    w.sunriseMin = std::stoi(V);
+                else if (K == "sunset_min")
+                    w.sunsetMin = std::stoi(V);
+                else if (K == "demo_min")
+                    w.demoMin = std::stoi(V);
+                else if (K == "fetched_at")
+                    w.fetchedAt = std::stoll(V);
+            } catch (...) {}
+        }
+        w.loaded       = true;
+        g_liveWeather  = w;
+        g_weatherMtime = WRITE;
+    }
+
+    const int64_t NOW_EPOCH = sc<int64_t>(std::time(nullptr));
+    const bool    STALE     = !g_liveWeather.loaded || (NOW_EPOCH - g_liveWeather.fetchedAt) > 600;
+    if (STALE && g_weatherPid <= 0 && (g_lastWeatherSpawn == Clock::time_point{} || NOW - g_lastWeatherSpawn > std::chrono::seconds(30)))
+        spawnWeatherRefresh();
+}
+
+static void skyStep() {
+    const auto  NOW = Clock::now();
+    const float DT  = std::clamp(std::chrono::duration<float>(NOW - g_skyLast).count(), 0.F, 0.1F);
+    g_skyLast       = NOW;
+    g_cloudOff      = std::fmod(g_cloudOff + (0.010 + g_liveWeather.windKmh * 0.0016) * DT, 10000.0);
+}
+
+static SSkyParams buildSkyParams(PHLMONITOR m) {
+    SSkyParams p;
+    p.box      = {0, 0, m->m_transformedSize.x, m->m_transformedSize.y};
+    p.scale    = m->m_scale;
+    p.time     = std::chrono::duration<float>(Clock::now() - g_snowStart).count();
+    p.clouds   = liveClouds();
+    p.fog      = liveFog();
+    p.storm    = liveStorm();
+    p.flash    = g_rainFlash;
+    p.cloudOff = sc<float>(g_cloudOff);
+    const auto T = currentTheme(false);
+    p.bg         = T.bg;
+    p.accent     = T.accent;
+
+    const std::time_t NOW_T = std::time(nullptr);
+    std::tm           lt{};
+    localtime_r(&NOW_T, &lt);
+
+    const double NOW_MIN = g_liveWeather.demoMin >= 0 ? sc<double>(g_liveWeather.demoMin) : (lt.tm_hour * 60.0 + lt.tm_min + lt.tm_sec / 60.0);
+    const double SR      = std::clamp(sc<double>(g_liveWeather.sunriseMin), 180.0, 660.0);
+    const double SS      = std::clamp(sc<double>(g_liveWeather.sunsetMin), SR + 180.0, 1380.0);
+    const double DAY_LEN = SS - SR;
+
+    constexpr double PI = 3.14159265358979323846;
+
+    // Sun position & smooth elevation across dawn -> day -> golden hour -> night
+    const double DAY_FRAC = (NOW_MIN - SR) / DAY_LEN;
+    double       sunElev  = -0.6;
+    if (DAY_FRAC >= 0.0 && DAY_FRAC <= 1.0) {
+        sunElev = std::sin(DAY_FRAC * PI);
+    } else {
+        const double dBefore = SR - NOW_MIN; // positive before sunrise
+        const double dAfter  = NOW_MIN - SS; // positive after sunset
+        const double distMin = DAY_FRAC < 0.0 ? dBefore : dAfter;
+        sunElev              = -std::clamp(distMin / 90.0, 0.0, 1.0) * 0.65;
+    }
+    p.sunX    = sc<float>(std::clamp(0.10 + 0.80 * DAY_FRAC, 0.05, 0.95));
+    p.sunY    = sc<float>(std::clamp(0.74 - 0.58 * sunElev, 0.12, 1.08));
+    p.sunElev = sc<float>(sunElev);
+
+    // Moon arc across the night sky (sunset -> midnight -> sunrise)
+    const double NIGHT_LEN = 1440.0 - DAY_LEN;
+    double       moonElev  = -0.6;
+    double       moonX     = 0.5;
+    if (NOW_MIN < SR || NOW_MIN > SS) {
+        const double SINCE_SS   = NOW_MIN >= SS ? (NOW_MIN - SS) : (NOW_MIN + 1440.0 - SS);
+        const double NIGHT_FRAC = std::clamp(SINCE_SS / std::max(NIGHT_LEN, 60.0), 0.0, 1.0);
+        moonElev                = std::sin(NIGHT_FRAC * PI);
+        moonX                   = 0.14 + 0.72 * NIGHT_FRAC;
+    }
+    p.moonX    = sc<float>(moonX);
+    p.moonY    = sc<float>(std::clamp(0.68 - 0.52 * moonElev, 0.14, 1.05));
+    p.moonElev = sc<float>(moonElev);
+
+    // Real current lunar phase (0 = new, 0.5 = full), referenced to 2000-01-06 18:14 UTC
+    constexpr double SYNODIC = 2551442.861;
+    double           phase   = std::fmod(sc<double>(NOW_T) - 947182440.0, SYNODIC) / SYNODIC;
+    if (phase < 0.0)
+        phase += 1.0;
+    p.moonPhase = sc<float>(phase);
+    return p;
+}
+
+class CSkyElement : public IPassElement {
+  public:
+    CSkyElement(PHLMONITORREF monitor) : m_monitor(monitor) {}
+    virtual ~CSkyElement() = default;
+
+    virtual std::vector<UP<IPassElement>> draw(CRenderContext& ctx) override {
+        const auto MON = m_monitor.lock();
+        if (!MON || !g_pFxRenderer || g_unloading)
+            return {};
+        g_pFxRenderer->drawSky(ctx, buildSkyParams(MON));
+        return {};
+    }
+
+    virtual bool needsLiveBlur(CRenderContext&) override {
+        return false;
+    }
+    virtual bool needsPrecomputeBlur(CRenderContext&) override {
+        return false;
+    }
+    virtual bool disableSimplification(CRenderContext&) override {
+        return true;
+    }
+    virtual bool undiscardable(CRenderContext&) override {
+        return true;
+    }
+    virtual const char* passName() override {
+        return "CSkyElement";
+    }
+    virtual ePassElementType type() override {
+        return EK_CUSTOM;
+    }
+
+  private:
+    PHLMONITORREF m_monitor;
 };
 
 // ── water ripples ───────────────────────────────────────────────────────────
@@ -1975,6 +2349,7 @@ static void onRenderStage(const Event::SRenderStageEvent& e) {
 
     if (e.stage == RENDER_PRE) {
         retainSurfaceTextures();
+        holdSiblingsStep();
         claimPendingCloses();
         checkNewPopups();
         updatePanelFx();
@@ -1999,7 +2374,11 @@ static void onRenderStage(const Event::SRenderStageEvent& e) {
     if (ctx.m_renderingSnapshot || ctx.m_renderingCapture)
         return;
 
-    // ripples bend the wallpaper itself, so they go first
+    // live weather sky sits right over the wallpaper (before ripples, rain and snow)
+    if (e.stage == RENDER_POST_WALLPAPER && followWeatherOn() && weatherVisibleOn(e.monitor))
+        IHyprRenderer::addPassElement(ctx, makeUnique<CSkyElement>(e.monitor));
+
+    // ripples bend the wallpaper (and living sky), so they go next
     if (e.stage == RENDER_POST_WALLPAPER && !g_ripples.empty() && waterOn())
         IHyprRenderer::addPassElement(ctx, makeUnique<CWaterElement>(e.monitor));
 
@@ -2048,7 +2427,7 @@ static void onTick() {
 
     claimPendingCloses();
 
-    bool any = false;
+    bool any = holdSiblingsStep();
 
     // close effects: repaint the whole monitor (shards and lamps go anywhere)
     for (const auto& fx : g_closeFx) {
@@ -2056,7 +2435,7 @@ static void onTick() {
             g_pHyprRenderer->damageMonitor(MON);
     }
     std::erase_if(g_closeFx, [](const auto& fx) { return fx.monitor.expired() || progressOf(fx.start, fx.durMs) >= 1.F; });
-    any = !g_closeFx.empty();
+    any = any || !g_closeFx.empty();
 
     // open effects
     std::erase_if(g_openWindows, [&](const PHLWINDOWREF& ref) {
@@ -2096,14 +2475,27 @@ static void onTick() {
     if (cursorStep())
         any = true;
 
+    static Clock::time_point lastSkyDamage{};
     if (weatherVisibleAnywhere()) {
+        if (followWeatherOn()) {
+            liveWeatherPoll();
+            skyStep();
+        }
         if (snowOn())
             snowStep();
         if (rainOn())
             rainStep();
-        for (const auto& m : State::monitorState()->monitors())
-            if (weatherVisibleOn(m))
-                g_pHyprRenderer->damageMonitor(m);
+
+        // When only the slow-drifting weather sky is running (no rain/snow/matrix/ambient),
+        // throttle compositor repaints to ~20 FPS so GPU stays near idle on 4K/5K displays.
+        const bool SKY_ONLY = followWeatherOn() && !snowOn() && !rainOn() && !matrixOn() && !ambientOn() && g_rainFlash <= 0.01F;
+        const auto NOW_DMG  = Clock::now();
+        if (!SKY_ONLY || NOW_DMG - lastSkyDamage >= std::chrono::milliseconds(50)) {
+            for (const auto& m : State::monitorState()->monitors())
+                if (weatherVisibleOn(m))
+                    g_pHyprRenderer->damageMonitor(m);
+            lastSkyDamage = NOW_DMG;
+        }
         g_snowRunning = true;
         any           = true;
     } else if (weatherOn()) {
@@ -2213,6 +2605,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     cfg.cursorFind    = makeShared<CBoolValue>("plugin:omarchy_compiz:cursor_find", "shake the mouse to show where the pointer is", false);
     cfg.firepaint     = makeShared<CBoolValue>("plugin:omarchy_compiz:firepaint", "hold Super+Shift and move the mouse to draw fire", false);
     cfg.water         = makeShared<CBoolValue>("plugin:omarchy_compiz:water", "clicking the desktop ripples the wallpaper (raindrops too, in the rain)", false);
+    cfg.followWeather = makeShared<CBoolValue>("plugin:omarchy_compiz:follow_weather", "match desktop sky, sun, moon, clouds, rain and snow to live local weather", false);
     cfg.panelDurationMs = makeShared<CIntValue>("plugin:omarchy_compiz:panel_duration_ms", "bar panel/popup effect duration in ms", 300, SIntValueOptions{.min = 80, .max = 2000});
     cfg.replaceOpenAnim =
         makeShared<CBoolValue>("plugin:omarchy_compiz:replace_open_animation", "skip Hyprland's own windowsIn/fadeIn animation when an open effect plays", true);
@@ -2222,7 +2615,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                            cfg.snowLayer, cfg.snowAmount, cfg.snowWind, cfg.snowSettle, cfg.rain, cfg.rainAmount, cfg.rainLayer,
                                                            cfg.wobbly, cfg.wobblyStyle, cfg.workspaceMotion, cfg.matrix, cfg.matrixColor,
                                                            cfg.matrixAmount, cfg.matrixLayer, cfg.panelEffect, cfg.panelDurationMs, cfg.ambient, cfg.ambientAmount,
-                                                           cfg.ambientLayer, cfg.cursorTrail, cfg.cursorFind, cfg.firepaint, cfg.water}) {
+                                                           cfg.ambientLayer, cfg.cursorTrail, cfg.cursorFind, cfg.firepaint, cfg.water, cfg.followWeather}) {
         HyprlandAPI::addConfigValueV2(PHANDLE, v);
     }
 
@@ -2262,6 +2655,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             if (g_unloading)
                 return;
             syncCore();
+            liveWeatherPoll();
             if (!g_snowRunning)
                 snowKick(); // no-op unless weather is on and visible somewhere
             self->updateTimeout(std::chrono::seconds(1));
@@ -2311,12 +2705,17 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_openWindows.clear();
     g_pendingClose.clear();
     g_closeFx.clear();
+    g_heldSiblings.clear();
     g_retained.clear();
     g_snowCaps.clear();
     g_snowMons.clear();
     g_rainMons.clear();
     g_wsOffsets.clear();
     g_snowRunning = false;
+    if (g_weatherPid > 0) {
+        waitpid(g_weatherPid, nullptr, WNOHANG);
+        g_weatherPid = -1;
+    }
 
     if (GL::g_pHyprOpenGL)
         GL::g_pHyprOpenGL->makeEGLCurrent();

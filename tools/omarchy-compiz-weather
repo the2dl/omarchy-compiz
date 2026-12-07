@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Fetch live weather for omarchy-compiz's follow_weather mode.
+
+Uses the same location sources as Omarchy's built-in weather panel
+(~/.local/state/omarchy/settings/weather.json, falling back to
+https://geo.omarchy.org/) and queries Open-Meteo (no API key needed) for
+current weather code, cloud cover, wind speed, temperature, and today's
+exact local sunrise/sunset times.
+
+Writes an atomic key=value state file at:
+  ~/.cache/omarchy-compiz/weather.state
+
+Usage:
+  omarchy-compiz-weather             fetch live weather and update state file
+  omarchy-compiz-weather --status    print a short human-readable summary
+  omarchy-compiz-weather --demo MODE preview a weather/time preset:
+                                     live | sunrise | sunny | cloudy | sunset |
+                                     night | fog | rain | storm | snow
+"""
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CACHE_DIR = os.path.expanduser("~/.cache/omarchy-compiz")
+STATE_FILE = os.path.join(CACHE_DIR, "weather.state")
+GEO_CACHE = os.path.join(CACHE_DIR, "geo.json")
+LOC_FILE = os.path.expanduser("~/.local/state/omarchy/settings/weather.json")
+USER_AGENT = "omarchy-compiz/1.1 (+https://github.com/the2dl/omarchy-compiz)"
+
+
+WMO_LABELS = {
+    0: "Clear",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Fog",
+    48: "Rime fog",
+    51: "Light drizzle",
+    53: "Drizzle",
+    55: "Heavy drizzle",
+    56: "Freezing drizzle",
+    57: "Heavy freezing drizzle",
+    61: "Light rain",
+    63: "Rain",
+    65: "Heavy rain",
+    66: "Freezing rain",
+    67: "Heavy freezing rain",
+    71: "Light snow",
+    73: "Snow",
+    75: "Heavy snow",
+    77: "Snow grains",
+    80: "Rain showers",
+    81: "Rain showers",
+    82: "Heavy showers",
+    85: "Snow showers",
+    86: "Heavy snow showers",
+    95: "Thunderstorm",
+    96: "Thunderstorm",
+    99: "Severe storm",
+}
+
+
+def fetch_json(url, timeout=5):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def parse_hhmm_minutes(iso_str, default_min):
+    try:
+        tpart = str(iso_str).split("T", 1)[1]
+        hh, mm = tpart.split(":")[:2]
+        return int(hh) * 60 + int(mm)
+    except Exception:
+        return default_min
+
+
+def load_location():
+    # 1. Explicit Omarchy weather setting
+    if os.path.exists(LOC_FILE):
+        try:
+            data = json.load(open(LOC_FILE))
+            lat = data.get("latitude")
+            lon = data.get("longitude")
+            name = str(data.get("name") or "").strip()
+            country = str(data.get("country") or "").strip().upper()
+            if lat is not None and lon is not None:
+                return name or "Local", float(lat), float(lon), country
+            if name:
+                # Geocode name once via Open-Meteo
+                q = urllib.parse.urlencode({"name": name, "count": 1, "language": "en", "format": "json"})
+                geo = fetch_json(f"https://geocoding-api.open-meteo.com/v1/search?{q}")
+                results = geo.get("results") or []
+                if results:
+                    r = results[0]
+                    return (
+                        str(r.get("name") or name),
+                        float(r["latitude"]),
+                        float(r["longitude"]),
+                        str(r.get("country_code") or country).upper(),
+                    )
+        except Exception:
+            pass
+
+    # 2. Cached IP geo lookup (valid 6 hours)
+    if os.path.exists(GEO_CACHE):
+        try:
+            age = time.time() - os.path.getmtime(GEO_CACHE)
+            if age < 6 * 3600:
+                g = json.load(open(GEO_CACHE))
+                if g.get("latitude") is not None and g.get("longitude") is not None:
+                    return (
+                        str(g.get("name") or "Local"),
+                        float(g["latitude"]),
+                        float(g["longitude"]),
+                        str(g.get("country") or "").upper(),
+                    )
+        except Exception:
+            pass
+
+    # 3. Auto-detect via geo.omarchy.org
+    g = fetch_json("https://geo.omarchy.org/", timeout=5)
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp = GEO_CACHE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(g, f)
+    os.replace(tmp, GEO_CACHE)
+    return (
+        str(g.get("name") or "Local"),
+        float(g["latitude"]),
+        float(g["longitude"]),
+        str(g.get("country") or "").upper(),
+    )
+
+
+def write_state(fields):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp = f"{STATE_FILE}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        for k, v in fields.items():
+            f.write(f"{k}={v}\n")
+    os.replace(tmp, STATE_FILE)
+
+
+def read_state():
+    out = {}
+    if not os.path.exists(STATE_FILE):
+        return out
+    try:
+        with open(STATE_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+    except Exception:
+        pass
+    return out
+
+
+def fetch_live():
+    place, lat, lon, country = load_location()
+    params = urllib.parse.urlencode(
+        {
+            "latitude": f"{lat:.5f}",
+            "longitude": f"{lon:.5f}",
+            "current": "weather_code,cloud_cover,wind_speed_10m,wind_direction_10m,is_day,precipitation,rain,snowfall,temperature_2m",
+            "daily": "sunrise,sunset",
+            "timezone": "auto",
+            "forecast_days": 1,
+        }
+    )
+    data = fetch_json(f"https://api.open-meteo.com/v1/forecast?{params}", timeout=6)
+    cur = data.get("current") or {}
+    daily = data.get("daily") or {}
+    sunrises = daily.get("sunrise") or []
+    sunsets = daily.get("sunset") or []
+
+    sunrise_min = parse_hhmm_minutes(sunrises[0] if sunrises else "", 390)
+    sunset_min = parse_hhmm_minutes(sunsets[0] if sunsets else "", 1110)
+
+    state = {
+        "place": place.replace("\n", " "),
+        "country": country,
+        "temp_c": f"{float(cur.get('temperature_2m', 15.0)):.1f}",
+        "weather_code": int(cur.get("weather_code", 0)),
+        "cloud_cover": int(round(float(cur.get("cloud_cover", 0)))),
+        "wind_kmh": f"{float(cur.get('wind_speed_10m', 8.0)):.1f}",
+        "is_day": int(cur.get("is_day", 1)),
+        "sunrise_min": sunrise_min,
+        "sunset_min": sunset_min,
+        "demo_min": -1,
+        "fetched_at": int(time.time()),
+    }
+    write_state(state)
+    return state
+
+
+def apply_demo(mode):
+    if mode == "live":
+        return fetch_live()
+
+    presets = {
+        "sunrise": (1, 35, 10.0, 1, 420, 1080, 435, 11.0),
+        "sunny": (1, 22, 12.0, 1, 390, 1140, 780, 22.0),
+        "cloudy": (3, 88, 18.0, 1, 390, 1140, 810, 14.0),
+        "sunset": (2, 52, 14.0, 1, 390, 1110, 1095, 17.0),
+        "night": (1, 24, 9.0, 0, 390, 1110, 1380, 8.0),
+        "fog": (45, 85, 6.0, 1, 410, 1050, 480, 9.0),
+        "rain": (63, 95, 22.0, 1, 410, 1050, 840, 12.0),
+        "storm": (95, 100, 38.0, 1, 410, 1050, 960, 16.0),
+        "snow": (73, 92, 24.0, 1, 430, 980, 660, -2.0),
+    }
+    if mode not in presets:
+        sys.exit(f"unknown demo preset '{mode}' (try: live, {', '.join(presets)})")
+
+    code, clouds, wind, is_day, sr, ss, dmin, tc = presets[mode]
+    state = {
+        "place": f"Demo ({mode})",
+        "country": "US",
+        "temp_c": f"{tc:.1f}",
+        "weather_code": code,
+        "cloud_cover": clouds,
+        "wind_kmh": f"{wind:.1f}",
+        "is_day": is_day,
+        "sunrise_min": sr,
+        "sunset_min": ss,
+        "demo_min": dmin,
+        "fetched_at": int(time.time()) + 86400,  # hold demo until live refresh
+    }
+    write_state(state)
+    return state
+
+
+def format_status(st):
+    if not st:
+        return "Fetching weather..."
+    place = st.get("place", "Local")
+    code = int(st.get("weather_code", 0))
+    label = WMO_LABELS.get(code, "Clear")
+    clouds = int(st.get("cloud_cover", 0))
+    country = st.get("country", "")
+    temp_c = float(st.get("temp_c", 0.0))
+    if country in ("US", "LR", "MM"):
+        temp_str = f"{round(temp_c * 9.0 / 5.0 + 32.0)}°F"
+    else:
+        temp_str = f"{round(temp_c)}°C"
+    return f"{place} · {temp_str} · {label} · {clouds}% clouds"
+
+
+def main():
+    args = sys.argv[1:]
+    if "--status" in args:
+        st = read_state()
+        if not st:
+            try:
+                st = fetch_live()
+            except Exception:
+                pass
+        print(format_status(st))
+        return
+    if "--demo" in args:
+        idx = args.index("--demo")
+        if idx + 1 >= len(args):
+            sys.exit("usage: omarchy-compiz-weather --demo <preset>")
+        st = apply_demo(args[idx + 1])
+        print(format_status(st))
+        return
+
+    st = fetch_live()
+    if "--print" in args:
+        print(format_status(st))
+
+
+if __name__ == "__main__":
+    main()

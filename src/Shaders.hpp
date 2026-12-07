@@ -387,33 +387,41 @@ void main() {
 }
 )GLSL";
 
-    // ── shatter: 3D glass shards ────────────────────────────────────────────
-    // Every shard is a thin glass prism (front, back, edge walls). After the
-    // pane cracks, a shockwave from the impact point sends the shards
-    // tumbling around random 3D axes, toward the viewer in perspective and
-    // down under gravity. Faces are lit (diffuse + specular glint + fresnel
-    // sheen); back faces read as tinted glass, edges as bright glass rims.
+    // ── shatter: photorealistic 3D Voronoi glass shatter with shadows & floor ─
+    // Organic Voronoi shards clustered along jagged stress faults, rendered in
+    // two passes (soft 3D drop shadows + anti-aliased HD glass). Uses true
+    // directional 3D beveled normals, a high-contrast HDR studio reflection
+    // map, heavy top-down collapse, stiff glass floor clatter, and twinkling dust.
     inline constexpr const char* SHATTER_VERT = R"GLSL(#version 300 es
 precision highp float;
 uniform mat3  proj;     // maps window-normalized 0..1 onto u_win
 uniform vec4  u_win;
+uniform vec4  u_dest;   // full monitor framebuffer box (target px)
 uniform float u_t;
 uniform float u_scale;
 uniform vec2  u_impact; // window-normalized
+uniform float u_shadow; // 1.0 = soft drop-shadow pass, 0.0 = glass pass
 in vec2  a_corner;
 in vec2  a_center;
 in float a_rand;
-in vec3  a_bary;
-in float a_z;     // +1 front face, -1 back face
-in float a_kind;  // 0 front, 1 back, 2 edge wall
-in vec2  a_sideN; // outward normal of an edge wall (px space)
+in vec3  a_bary;  // exact aspect-space distances to 3 nearest polygon edges
+in float a_z;     // +1 front face, -1 back face, 0 micro-splinter
+in float a_kind;  // 0 front, 1 back, 2 edge wall, 3 micro-splinter
+in vec2  a_sideN; // outward normal of edge wall / wedge bevel (px space)
+in float a_size;  // characteristic shard size in aspect-space
 out vec2  v_wuv;
 out float v_alpha;
-out vec3  v_bary;
+out vec3  v_edgePx;
 out vec3  v_n;
+out vec3  v_edgeN;
 out vec3  v_view;
 out float v_kind;
 out float v_vis;
+out float v_crack;
+out float v_lt;
+out float v_rNorm;
+out float v_zCoord;
+out float v_shadowA;
 
 float h1(float x) {
     return fract(sin(x * 127.1 + 3.7) * 43758.5453);
@@ -425,83 +433,346 @@ vec3 rot(vec3 p, vec3 ax, float a) {
 }
 
 void main() {
-    vec2  sz   = u_win.zw;
-    float s    = u_scale;
-    vec2  cpx  = a_center * sz;
-    vec2  dir  = cpx - u_impact * sz;
-    float dist = length(dir);
+    // Shadow pass only uses the front-face shard silhouettes (no back/wall/dust double-darkening)
+    if (u_shadow > 0.5 && a_kind > 0.5) {
+        gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+        v_alpha     = 0.0;
+        v_vis       = 0.0;
+        v_kind      = a_kind;
+        v_wuv       = a_corner;
+        v_edgePx    = vec3(0.0);
+        v_n         = vec3(0.0, 0.0, 1.0);
+        v_edgeN     = vec3(0.0, 0.0, 1.0);
+        v_view      = vec3(0.0, 0.0, 1.0);
+        v_crack     = 0.0;
+        v_lt        = 0.0;
+        v_rNorm     = 0.0;
+        v_zCoord    = 0.0;
+        v_shadowA   = 0.0;
+        return;
+    }
+
+    vec2  sz    = u_win.zw;
+    float diag  = length(sz);
+    float s     = u_scale;
+    float monH  = max(u_dest.w, sz.y);
+    vec2  cpx   = a_center * sz;
+    vec2  impPx = u_impact * sz;
+    vec2  dir   = cpx - impPx;
+    float dist  = length(dir);
     dir = dist > 0.001 ? dir / dist : vec2(0.0, -1.0);
 
-    // shockwave: shards near the impact let go first
-    float delay = clamp(dist / length(sz), 0.0, 1.0) * 0.35;
-    float lt    = clamp((u_t - delay) / (1.0 - delay), 0.0, 1.0);
+    float maxDist = max(
+        max(length(impPx), length(sz - impPx)),
+        max(length(vec2(sz.x - impPx.x, impPx.y)), length(vec2(impPx.x, sz.y - impPx.y)))
+    );
+    float rNorm = clamp(dist / max(maxDist, 1.0), 0.0, 1.0);
+    float yNorm = clamp(a_center.y, 0.0, 1.0);
+    float small = clamp(1.0 - a_size / 0.095, 0.0, 1.0);
+    float core  = pow(1.0 - rNorm, 1.35);
 
-    vec3  ax   = normalize(vec3(h1(a_rand * 3.1) - 0.5, h1(a_rand * 7.3) - 0.5, (h1(a_rand * 11.7) - 0.5) * 0.5) + 1e-4);
-    float spin = (2.5 + 6.0 * h1(a_rand * 5.9)) * (h1(a_rand * 2.3) > 0.5 ? 1.0 : -1.0);
+    // Top-down fracture cascade with slight organic cluster jitter
+    float wave = 0.68 * yNorm + 0.32 * rNorm;
 
-    float thick = 4.5 * s;
-    vec3  P = vec3((a_corner - a_center) * sz, a_z * thick * 0.5);
-    vec3  N = a_kind < 0.5 ? vec3(0.0, 0.0, 1.0) : (a_kind < 1.5 ? vec3(0.0, 0.0, -1.0) : vec3(a_sideN, 0.0));
-    P = rot(P, ax, spin * lt);
-    N = rot(N, ax, spin * lt);
+    // Phase 1: crisp jagged cracks snap top-down through the pane
+    float crackT = wave * 0.14;
+    float crack  = smoothstep(crackT, crackT + 0.025, u_t) * smoothstep(0.0, 0.006, u_t);
 
-    float speed = (0.25 + 0.6 * a_rand) * length(sz) * 0.9;
-    vec3  C = vec3(cpx + dir * speed * lt + vec2(0.0, 1500.0 * s) * lt * lt,
-                   (120.0 + 520.0 * h1(a_rand * 4.4)) * s * lt);
-    vec3  W = C + P; // px, z toward the viewer
+    // Phase 2: heavy top-down collapse (top shards let go first so they fall onto the floor)
+    float delay      = 0.065 + 0.22 * wave + h1(a_rand * 9.1) * 0.045;
+    bool  isSplinter = a_kind > 2.5;
+    float startT     = isSplinter ? (0.045 + crackT) : delay;
+    float tau        = max(u_t - startT, 0.0);
+    float flt        = clamp(tau / max(1.0 - startT, 0.01), 0.0, 1.0);
 
-    // perspective, vanishing point at the window center
-    float D   = max(length(sz) * 1.2, 900.0 * s);
-    vec2  vp  = 0.5 * sz;
-    float k   = D / max(D - W.z, 0.2 * D);
+    float D  = max(max(diag * 1.3, monH * 1.2), 980.0 * s);
+    vec2  vp = 0.5 * sz;
+
+    // Subtle natural release drift (NO goofy upward popcorn hop — real heavy glass collapses!)
+    float speed = (0.06 + 0.18 * core + 0.09 * small + 0.09 * h1(a_rand * 1.7)) * diag;
+    if (isSplinter)
+        speed *= 1.55 + 0.55 * h1(a_rand * 8.3);
+
+    vec2  perp = vec2(-dir.y, dir.x);
+    vec2  vXY  = dir * speed + perp * ((h1(a_rand * 6.3) - 0.5) * (isSplinter ? 0.85 : 0.28) * speed);
+    float vx0  = vXY.x * 0.72;
+    float vy0  = max(vXY.y * 0.18, 0.0) - (isSplinter ? 0.12 : 0.03) * monH * h1(a_rand * 2.9);
+
+    // Subtle 3D depth separation so shards peel forward naturally without zooming wildly
+    // Ordering matches zOrder in makeShatterMesh.
+    float zFrac = -0.04 + 0.24 * core + 0.12 * h1(a_rand * 4.4) + 0.06 * small;
+    if (isSplinter)
+        zFrac += 0.10;
+    float vz0 = zFrac * D * 0.75;
+
+    // Heavy glass gravity + stiff low clatter bounce on the bottom edge of the monitor
+    float g = (isSplinter ? 6.8 : (7.8 + 1.8 * (1.0 - small))) * monH;
+
+    // Natural scattered landing depth along the bottom strip of the screen
+    float shardRad     = isSplinter ? (2.0 * s) : (a_size * sz.y * 0.34);
+    float floorScreenY = (u_dest.y + u_dest.w) - u_win.y - (shardRad + (3.0 + 30.0 * pow(h1(a_rand * 8.1), 1.3)) * s);
+
+    float H0       = max(floorScreenY - cpx.y, 4.0 * s);
+    float tEst     = (-vy0 + sqrt(max(vy0 * vy0 + 2.0 * g * H0, 0.0))) / g;
+    float zEst     = vz0 * tEst;
+    float kEst     = D / max(D - zEst, 0.25 * D);
+    float floorY3D = vp.y + (floorScreenY - vp.y) / kEst;
+    float H        = max(floorY3D - cpx.y, 2.0 * s);
+
+    float vHit = sqrt(max(vy0 * vy0 + 2.0 * g * H, 0.0));
+    float t1   = max((-vy0 + vHit) / g, 0.001);
+
+    // Low, stiff glass restitution (real glass clatters & skitters, doesn't bounce like rubber)
+    float e1  = isSplinter ? (0.18 + 0.14 * h1(a_rand * 3.7)) : (0.08 + 0.12 * h1(a_rand * 3.7));
+    float v1  = vHit * e1;
+    float dt1 = 2.0 * v1 / g;
+    float t2  = t1 + dt1;
+
+    float v2  = v1 * (e1 * 0.55);
+    float dt2 = 2.0 * v2 / g;
+    float t3  = t2 + dt2;
+
+    float yPos, xPos, zPos, spinTime;
+    float preBow = isSplinter ? 0.0 : crack * (1.0 - smoothstep(0.0, 0.05, tau)) * (0.2 + 0.8 * core);
+    float kickX  = (h1(a_rand * 13.7) - 0.5) * 0.18 * monH;
+
+    if (tau <= 0.0) {
+        xPos     = cpx.x;
+        yPos     = cpx.y;
+        zPos     = preBow * 6.0 * s;
+        spinTime = 0.0;
+    } else if (tau < t1) {
+        xPos     = cpx.x + vx0 * tau;
+        yPos     = cpx.y + vy0 * tau + 0.5 * g * tau * tau;
+        zPos     = vz0 * tau + preBow * 6.0 * s;
+        spinTime = tau;
+    } else if (tau < t2) {
+        float u  = tau - t1;
+        float x1 = cpx.x + vx0 * t1;
+        float z1 = vz0 * t1;
+        xPos     = x1 + (vx0 * 0.50 + kickX) * u;
+        yPos     = floorY3D - v1 * u + 0.5 * g * u * u;
+        zPos     = z1 + vz0 * 0.35 * u;
+        spinTime = t1 + u * 0.42;
+    } else if (tau < t3) {
+        float u  = tau - t2;
+        float x2 = cpx.x + vx0 * t1 + (vx0 * 0.50 + kickX) * dt1;
+        float z2 = vz0 * t1 + vz0 * 0.35 * dt1;
+        xPos     = x2 + (vx0 * 0.18 + kickX * 0.30) * u;
+        yPos     = floorY3D - v2 * u + 0.5 * g * u * u;
+        zPos     = z2 + vz0 * 0.12 * u;
+        spinTime = t1 + dt1 * 0.42 + u * 0.15;
+    } else {
+        xPos     = cpx.x + vx0 * t1 + (vx0 * 0.50 + kickX) * dt1 + (vx0 * 0.18 + kickX * 0.30) * dt2;
+        yPos     = floorY3D;
+        zPos     = vz0 * t1 + vz0 * 0.35 * dt1 + vz0 * 0.12 * dt2;
+        spinTime = t1 + dt1 * 0.42 + dt2 * 0.15;
+    }
+
+    // Natural weighted 3D tumble: mostly tips forward and twists gently as it falls
+    vec3  tang   = vec3(-dir.y, dir.x, 0.0);
+    vec3  randAx = vec3(h1(a_rand * 3.1) - 0.5, h1(a_rand * 7.3) - 0.5, (h1(a_rand * 11.7) - 0.5) * 0.55);
+    vec3  ax     = normalize(tang * (isSplinter ? 0.25 : 0.55) + randAx * 0.85 + 1e-4);
+
+    float spinSign = h1(a_rand * 2.3) > 0.35 ? 1.0 : -1.0;
+    float spin     = isSplinter
+        ? (10.0 + 16.0 * h1(a_rand * 5.9)) * spinSign
+        : (2.2 + 3.2 * small + 2.2 * h1(a_rand * 5.9)) * spinSign;
+    float ang      = spin * spinTime + preBow * 0.04;
+
+    float thick = clamp(a_size * sz.y * 0.065, 1.1 * s, 2.3 * s) * smoothstep(0.0, 0.025, u_t);
+    float zOff  = isSplinter ? 0.0 : ((a_z - 1.0) * 0.5 * thick);
+    vec3  P     = vec3((a_corner - a_center) * sz, zOff);
+    vec3  N     = a_kind < 0.5 ? vec3(0.0, 0.0, 1.0)
+                : (a_kind < 1.5 ? vec3(0.0, 0.0, -1.0)
+                : (a_kind < 2.5 ? vec3(a_sideN, 0.0) : vec3(0.0, 0.0, 1.0)));
+    vec3  EN    = vec3(a_sideN, 0.0);
+
+    P  = rot(P, ax, ang);
+    N  = rot(N, ax, ang);
+    EN = rot(EN, ax, ang);
+
+    vec3  C   = vec3(xPos, yPos, zPos);
+    vec3  W   = C + P;
+    float k   = D / max(D - W.z, 0.20 * D);
     vec2  scr = vp + (W.xy - vp) * k;
+
+    // Drop shadow offset tightens into a crisp contact shadow when landed on the floor
+    float heightFrac = clamp((floorY3D - yPos) / max(monH * 0.35, 1.0), 0.0, 1.0);
+    if (u_shadow > 0.5) {
+        float lift = 0.28 + 0.72 * heightFrac + clamp(zPos / (0.35 * D), 0.0, 0.6);
+        scr += vec2(5.5, 12.0) * s * lift;
+    }
+
     gl_Position = vec4(proj * vec3(scr / sz, 1.0), 1.0);
 
-    vec3 cam = vec3(vp, D);
-    v_vis   = dot(N, cam - W);
-    v_n     = N;
-    v_view  = normalize(cam - W);
-    v_wuv   = a_corner;
-    v_bary  = a_bary;
-    v_kind  = a_kind;
-    v_alpha = 1.0 - smoothstep(0.6, 1.0, lt);
+    vec3 cam  = vec3(vp, D);
+    v_vis     = u_shadow > 0.5 ? 1.0 : dot(N, cam - W);
+    v_n       = N;
+    v_edgeN   = EN;
+    v_view    = normalize(cam - W);
+    v_wuv     = a_corner;
+    v_edgePx  = a_bary * sz.y;
+    v_kind    = a_kind;
+    v_crack   = crack;
+    v_lt      = flt;
+    v_rNorm   = rNorm;
+    v_zCoord  = a_z;
+    v_shadowA = smoothstep(0.0, 0.055, tau) * (0.30 - 0.10 * heightFrac);
+
+    // Stay 100% solid through shatter, fall, and floor clatter; dissolve smoothly
+    // after landing (smaller shards fade slightly earlier, larger pieces last).
+    float fadeStart = 0.77 + 0.08 * (1.0 - small) + 0.04 * h1(a_rand * 15.3);
+    float fadeEnd   = min(fadeStart + 0.15, 1.0);
+    float endFade   = 1.0 - smoothstep(fadeStart, fadeEnd, u_t);
+    v_alpha = isSplinter
+        ? smoothstep(0.0, 0.025, tau) * endFade
+        : endFade;
 }
 )GLSL";
 
     inline constexpr const char* SHATTER_FRAG = R"GLSL(
+uniform float u_shadow;
 in vec2  v_wuv;
 in float v_alpha;
-in vec3  v_bary;
+in vec3  v_edgePx;
 in vec3  v_n;
+in vec3  v_edgeN;
 in vec3  v_view;
 in float v_kind;
 in float v_vis;
+in float v_crack;
+in float v_lt;
+in float v_rNorm;
+in float v_zCoord;
+in float v_shadowA;
+
+// High-contrast procedural studio/sky environment reflection map.
+// Pixel-space convention: -Y is up (skylight), +Y is down (dark room floor), +Z is toward viewer.
+vec3 envReflect(vec3 R) {
+    float up = -R.y;
+    // Deep dark lower room vs crisp cool sky above the horizon
+    vec3 col = mix(vec3(0.025, 0.032, 0.045), vec3(0.18, 0.25, 0.34), smoothstep(-0.08, 0.45, up));
+    // Sharp bright overhead studio skylight band that sweeps cleanly across tilting glass
+    float skyBand = smoothstep(0.28, 0.52, up) * smoothstep(0.95, 0.62, up) * smoothstep(-0.75, -0.1, R.x) * smoothstep(0.85, 0.15, R.x);
+    col += vec3(1.15, 1.22, 1.30) * skyBand;
+    // Crisp secondary window reflection to the upper-left
+    vec3  L1   = normalize(vec3(-0.48, -0.58, 0.65));
+    vec3  L2   = normalize(vec3( 0.62, -0.28, 0.73));
+    col += vec3(2.4, 2.5, 2.65) * pow(max(dot(R, L1), 0.0), 64.0);
+    col += vec3(1.4, 1.55, 1.70) * pow(max(dot(R, L2), 0.0), 42.0);
+    return col;
+}
+
 void main() {
-    if (v_vis <= 0.0)
-        discard; // facing away: the prism's other side draws instead
+    if (v_alpha <= 0.001)
+        discard;
 
-    vec3  n    = normalize(v_n);
-    vec3  V    = normalize(v_view);
-    vec3  L    = normalize(vec3(-0.45, -0.65, 0.6)); // light from the upper left
-    float diff = max(dot(n, L), 0.0);
-    float spec = pow(max(dot(n, normalize(L + V)), 0.0), 48.0);
-    float fres = pow(1.0 - max(dot(n, V), 0.0), 3.0);
+    float s      = u_scale;
+    float edgePx = min(min(v_edgePx.x, v_edgePx.y), v_edgePx.z);
 
-    vec4 c = sampleWin(v_wuv);
-
-    if (v_kind < 0.5) {
-        float edgeD = min(min(v_bary.x, v_bary.y), v_bary.z);
-        float crack = (1.0 - smoothstep(0.0, 0.03, edgeD)) * smoothstep(0.0, 0.02, u_t) * (1.0 - smoothstep(0.12, 0.3, u_t));
-        float bevel = (1.0 - smoothstep(0.0, 0.07, edgeD)) * smoothstep(0.02, 0.1, u_t);
-        c.rgb = c.rgb * (0.72 + 0.4 * diff) + vec3(0.9, 0.95, 1.0) * (spec * 1.3 + fres * 0.35 + crack * 0.85 + bevel * 0.2) * c.a;
-    } else if (v_kind < 1.5) {
-        c.rgb = c.rgb * 0.35 + vec3(0.55, 0.7, 0.75) * (0.12 + spec) * c.a;
-    } else {
-        float a = c.a * 0.8;
-        c = vec4(mix(vec3(0.55, 0.7, 0.74), vec3(1.0), clamp(spec * 1.5 + diff * 0.35, 0.0, 1.0)) * a, a);
+    // ── Pass 1: Soft 3D cast drop shadow ──
+    if (u_shadow > 0.5) {
+        if (v_shadowA <= 0.001)
+            discard;
+        float srcA = sampleWin(v_wuv).a;
+        float soft = smoothstep(0.0, 4.5 * s, edgePx);
+        float a    = srcA * soft * v_shadowA * v_alpha;
+        fragColor  = vec4(0.0, 0.0, 0.0, a);
+        return;
     }
 
-    fragColor = c * v_alpha;
+    if (v_kind < 2.5 && v_vis <= 0.0)
+        discard;
+
+    vec3 n = normalize(v_n);
+    if (v_kind >= 2.5 && v_vis < 0.0)
+        n = -n;
+    vec3 V = normalize(v_view);
+
+    // Analytic sub-pixel anti-aliasing on detached shard silhouettes (eliminates non-MSAA jaggedness!)
+    float aa = v_kind < 1.5 ? mix(1.0, smoothstep(0.0, 1.25, edgePx), smoothstep(0.0, 0.02, v_lt)) : 1.0;
+
+    vec4 c;
+
+    if (v_kind < 0.5) {
+        // ── front face: optical glass with directional 3D beveled normal & HDR reflection ──
+        float tilt = clamp(1.0 - max(n.z, 0.0), 0.0, 1.0);
+
+        // True 3D chamfered glass bevel along the shard's perimeter:
+        // edges facing the light flash crisp bright; shadow edges go dark (no cartoon white outline!)
+        float bevel = (1.0 - smoothstep(0.0, 2.6 * s, edgePx)) * v_crack;
+        vec3  eN    = length(v_edgeN) > 0.001 ? normalize(v_edgeN) : vec3(0.0, 0.0, 1.0);
+        vec3  bn    = normalize(mix(n, eN, bevel * 0.62));
+
+        vec2 refractOff = bn.xy * (4.5 * s * (tilt + bevel * 0.25)) / u_win.zw;
+        c = sampleWin(v_wuv + refractOff);
+        if (tilt > 0.03 || bevel > 0.15) {
+            vec2 ca = bn.xy * (1.25 * s * (tilt + bevel * 0.45)) / u_win.zw;
+            c.r = mix(c.r, sampleWin(v_wuv + refractOff + ca).r, 0.65);
+            c.b = mix(c.b, sampleWin(v_wuv + refractOff - ca).b, 0.65);
+        }
+
+        // Physical glass Fresnel (IOR 1.52 -> F0 = 0.04) + HDR studio reflection
+        float ndv      = max(dot(bn, V), 0.0);
+        float fres     = 0.04 + 0.96 * pow(1.0 - ndv, 4.5);
+        vec3  R        = reflect(-V, bn);
+        vec3  env      = envReflect(R);
+        float shadeMix = clamp(v_crack * 0.22 + tilt * 1.55 + v_lt * 0.55, 0.0, 1.0);
+
+        // Directional crack seam while pane is cracking: bright silver TIR on lit seams,
+        // razor-sharp dark refraction line on shadow seams (looks etched into real glass!)
+        vec3  L1        = normalize(vec3(-0.48, -0.58, 0.65));
+        float edgeLit   = dot(eN, L1);
+        float crackCore = exp(-edgePx / (0.68 * s));
+        float crackDark = exp(-abs(edgePx - 1.25 * s) / (0.85 * s));
+        float preDetach = 1.0 - smoothstep(0.02, 0.24, v_lt);
+
+        // Darken surface naturally as grazing Fresnel takes over (energy conservation!)
+        c.rgb *= mix(1.0, 0.86 + 0.18 * max(dot(bn, L1), 0.0), shadeMix);
+        c.rgb *= 1.0 - (fres * 0.42 * shadeMix);
+        c.rgb *= 1.0 - crackDark * v_crack * (0.28 + 0.48 * preDetach) * (0.55 + 0.45 * clamp(-edgeLit, 0.0, 1.0));
+
+        // Add sweeping glossy glass reflection + directional silver bevel glint
+        float tirFlash = smoothstep(-0.15, 0.65, edgeLit) * crackCore * v_crack * (0.28 + 0.95 * preDetach);
+        c.rgb += (env * fres * shadeMix + vec3(0.92, 0.97, 1.0) * tirFlash) * c.a;
+
+        // Subtle prismatic dispersion only on intense specular bevel glints
+        float hotBevel = bevel * clamp(dot(env, vec3(0.33)) - 0.55, 0.0, 1.0);
+        c.rgb += vec3(0.16, 0.03, -0.14) * hotBevel * c.a;
+    } else if (v_kind < 1.5) {
+        // ── back face: dark smoked reflective glass with bright HDR sky reflections ──
+        c = sampleWin(v_wuv);
+        float bevel = 1.0 - smoothstep(0.0, 2.5 * s, edgePx);
+        vec3  eN    = length(v_edgeN) > 0.001 ? normalize(v_edgeN) : vec3(0.0, 0.0, -1.0);
+        vec3  bn    = normalize(mix(n, eN, bevel * 0.55));
+        float ndv   = max(dot(bn, V), 0.0);
+        float fres  = 0.06 + 0.94 * pow(1.0 - ndv, 3.8);
+        vec3  env   = envReflect(reflect(-V, bn));
+        // Real reverse-side glass reads dark & glossy with sharp reflections, not flat paint
+        c.rgb = c.rgb * 0.22 + (vec3(0.04, 0.08, 0.09) + env * (0.22 + fres * 0.95)) * c.a;
+    } else if (v_kind < 2.5) {
+        // ── edge walls: authentic dark-to-bright soda-lime fractured glass thickness ──
+        c = sampleWin(v_wuv);
+        float ndv  = max(dot(n, V), 0.0);
+        float fres = 0.06 + 0.94 * pow(1.0 - ndv, 3.5);
+        vec3  env  = envReflect(reflect(-V, n));
+        float rim  = smoothstep(0.60, 1.0, abs(v_zCoord));
+        float a    = c.a * (0.68 + 0.26 * fres);
+        // Deep bottle-green glass core with crisp reflective edges
+        vec3  col  = vec3(0.09, 0.20, 0.19) + env * (0.45 + 0.65 * fres) + vec3(0.75, 0.92, 0.90) * rim * 0.32;
+        c = vec4(col * a, a);
+    } else {
+        // ── microscopic glass dust: subtle except when catching a razor-sharp glint! ──
+        vec4  src   = sampleWin(v_wuv);
+        vec3  env   = envReflect(reflect(-V, n));
+        float glint = clamp(dot(env, vec3(0.33)), 0.0, 2.5);
+        float a     = src.a * clamp(0.10 + glint * 0.55, 0.0, 0.95);
+        vec3  col   = vec3(0.86, 0.95, 1.0) * (0.35 + glint * 1.15);
+        c = vec4(col * a, a);
+    }
+
+    fragColor = c * (v_alpha * aa);
 }
 )GLSL";
 
@@ -1199,6 +1470,270 @@ void main() {
     vec3 c     = texture(tex, (gl_FragCoord.xy + fdisp) / u_fbSize).rgb;
     c += vec3(0.9, 0.95, 1.0) * spec * 0.16;
     fragColor = vec4(c, 1.0);
+}
+)GLSL";
+
+    inline constexpr const char* BLIT_FRAG = R"GLSL(
+in vec2 v_px;
+uniform vec4 u_area;
+void main() {
+    vec2 uv = clamp((v_px - u_area.xy) / max(u_area.zw, vec2(1.0)), 0.0, 1.0);
+    fragColor = texture(tex, vec2(uv.x, 1.0 - uv.y));
+}
+)GLSL";
+
+    // ── live weather sky: dynamic sun, moon (real phase), stars, clouds, fog ─
+    // Driven by real local time + today's sunrise/sunset and live Open-Meteo
+    // conditions. Adapts its palette and opacity to the active Omarchy theme
+    // (moody dark-slate clouds on dark themes, airy sunlit clouds on light themes)
+    // so it harmonizes with the user's wallpaper instead of replacing it.
+    inline constexpr const char* SKY_FRAG = R"GLSL(
+in vec2 v_px;
+uniform vec4  u_area;     // monitor box, target px
+uniform vec4  u_sun;      // xy: normalized screen pos, z: elevation (-1..1), w: unused
+uniform vec4  u_moon;     // xy: normalized screen pos, z: elevation (-1..1), w: lunar phase (0..1)
+uniform vec4  u_weather;  // x: cloud_cover (0..1), y: fog (0..1), z: storm (0..1), w: lightning flash (0..1)
+uniform float u_cloudOff; // accumulated wind-driven drift
+
+float fbm3(vec2 p) {
+    float v = 0.0, a = 0.5;
+    mat2  m = mat2(1.62, 1.18, -1.18, 1.62);
+    for (int i = 0; i < 3; i++) {
+        v += a * vnoise(p);
+        p  = m * p + vec2(11.3, 7.1);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float cloudDensity(vec2 p, float cover) {
+    // Lightweight domain-warped FBM with wispy breaks even at high cloud cover
+    float w1 = vnoise(p * 0.75 + vec2(3.1, 1.7));
+    float n  = fbm3(p + vec2(w1 * 0.85, -w1 * 0.50));
+    float lo = mix(0.70, 0.26, cover);
+    float hi = mix(0.92, 0.72, cover);
+    return smoothstep(lo, hi, n);
+}
+
+void main() {
+    vec2  uv     = clamp((v_px - u_area.xy) / max(u_area.zw, vec2(1.0)), 0.0, 1.0);
+    float aspect = u_area.z / max(u_area.w, 1.0);
+    vec2  pAsp   = vec2(uv.x * aspect, uv.y);
+
+    float sunElev   = u_sun.z;
+    float moonElev  = u_moon.z;
+    float clouds    = clamp(u_weather.x, 0.0, 1.0);
+    float fog       = clamp(u_weather.y, 0.0, 1.0);
+    float storm     = clamp(u_weather.z, 0.0, 1.0);
+    float flash     = clamp(u_weather.w, 0.0, 1.0);
+
+    // Theme luminance: 0.0 = dark theme, 1.0 = light theme
+    float bgLuma     = dot(u_bgc, vec3(0.299, 0.587, 0.114));
+    float themeLight = smoothstep(0.18, 0.62, bgLuma);
+
+    // Day / Golden-hour twilight / Night blend weights
+    float dayness   = smoothstep(-0.08, 0.24, sunElev);
+    float nightness = smoothstep(0.08, -0.22, sunElev);
+    float golden    = exp(-pow((sunElev - 0.02) / 0.17, 2.0)) * (1.0 - storm * 0.65);
+
+    // ── 1. Subtle theme-harmonized atmospheric sky wash ──
+    vec3 darkDayTop  = mix(u_bgc, vec3(0.08, 0.15, 0.26), 0.55);
+    vec3 darkDayBot  = mix(u_bgc, vec3(0.14, 0.21, 0.30), 0.45);
+    vec3 lightDayTop = vec3(0.32, 0.58, 0.88);
+    vec3 lightDayBot = vec3(0.72, 0.85, 0.96);
+
+    vec3 darkNightTop  = mix(u_bgc * 0.55, vec3(0.02, 0.03, 0.07), 0.65);
+    vec3 darkNightBot  = mix(u_bgc * 0.75, vec3(0.05, 0.07, 0.13), 0.55);
+    vec3 lightNightTop = vec3(0.10, 0.14, 0.26);
+    vec3 lightNightBot = vec3(0.22, 0.26, 0.38);
+
+    vec3 dayTop   = mix(darkDayTop, lightDayTop, themeLight);
+    vec3 dayBot   = mix(darkDayBot, lightDayBot, themeLight);
+    vec3 nightTop = mix(darkNightTop, lightNightTop, themeLight);
+    vec3 nightBot = mix(darkNightBot, lightNightBot, themeLight);
+
+    vec3 twiTop   = mix(vec3(0.09, 0.11, 0.20), vec3(0.30, 0.38, 0.58), themeLight);
+    vec3 twiBot   = mix(vec3(0.42, 0.22, 0.15), vec3(0.90, 0.58, 0.38), themeLight);
+
+    vec3 topCol = mix(nightTop, dayTop, dayness);
+    vec3 botCol = mix(nightBot, dayBot, dayness);
+    topCol = mix(topCol, twiTop, golden * 0.60);
+    botCol = mix(botCol, twiBot, golden * 0.78);
+
+    // Overcast & storm mood
+    float greyMix = clamp(clouds * 0.58 + storm * 0.35 + fog * 0.35, 0.0, 0.88);
+    vec3  ovDark  = mix(u_bgc * 0.75, vec3(0.09, 0.11, 0.15), 0.55) * (1.0 - storm * 0.35);
+    vec3  ovLight = mix(vec3(0.28, 0.33, 0.40), vec3(0.68, 0.72, 0.77), dayness) * (1.0 - storm * 0.32);
+    vec3  ovCol   = mix(ovDark, ovLight, themeLight);
+    topCol = mix(topCol, ovCol, greyMix);
+    botCol = mix(botCol, ovCol * 1.12, greyMix);
+
+    vec3  skyCol = mix(topCol, botCol, pow(uv.y, 0.75));
+    // Gentle vertical veil: stronger in the upper sky, fading softly so wallpaper stays crisp
+    float veilA  = mix(mix(0.34, 0.46, themeLight), mix(0.08, 0.16, themeLight), smoothstep(0.15, 0.95, uv.y));
+    veilA *= 0.80 + 0.25 * (nightness + storm * 0.6);
+
+    vec4 acc = vec4(skyCol * veilA, veilA);
+
+    // ── 2. Twinkling night stars ──
+    if (nightness > 0.01) {
+        float starFade = nightness * (1.0 - clouds * 0.82) * (1.0 - fog * 0.82) * (1.0 - smoothstep(0.50, 0.92, uv.y));
+        if (starFade > 0.01) {
+            vec3 stars = vec3(0.0);
+            for (int k = 0; k < 2; k++) {
+                float cell = (k == 0 ? 36.0 : 64.0) * u_scale;
+                vec2  p    = v_px - u_area.xy;
+                vec2  id   = floor(p / cell);
+                float h    = hash12(id + float(k) * 19.7);
+                if (h > (k == 0 ? 0.16 : 0.24))
+                    continue;
+                float h2 = hash12(id * 2.1 + 3.7);
+                float h3 = hash12(id * 3.3 + 7.1);
+                vec2  c  = (id + 0.22 + 0.56 * vec2(h2, h3)) * cell;
+                float d  = length(p - c);
+                float r  = (k == 0 ? 1.05 : 1.65) * u_scale * (0.65 + 0.7 * h3);
+                float tw = 0.65 + 0.35 * sin(u_time * (1.2 + h2 * 2.8) + h3 * 25.0);
+                vec3  st = mix(vec3(0.75, 0.84, 1.0), vec3(1.0, 0.92, 0.78), h2);
+                stars += st * exp(-d * d / (r * r)) * tw * starFade * (k == 0 ? 0.55 : 0.95);
+            }
+            acc.rgb += stars;
+            acc.a    = clamp(acc.a + dot(stars, vec3(0.33)) * 0.4, 0.0, 1.0);
+        }
+    }
+
+    // ── 3. Moving Sun (glow + disc + subtle sunbeams) ──
+    vec2  sunAsp = vec2(u_sun.x * aspect, u_sun.y);
+    float dSun   = length(pAsp - sunAsp);
+    float sunVis = smoothstep(-0.18, 0.08, sunElev);
+    vec3  sunCol = mix(vec3(1.0, 0.50, 0.24), vec3(1.0, 0.94, 0.82), smoothstep(0.0, 0.34, sunElev));
+
+    if (sunVis > 0.001) {
+        float clearK  = 1.0 - clouds * 0.76;
+        float glowK   = mix(0.62, 1.0, themeLight);
+        float scatter = exp(-dSun * 2.3) * (0.18 + 0.34 * golden) * (0.28 + 0.72 * clearK) * glowK;
+        float halo    = exp(-dSun * 9.0) * 0.42 * (0.18 + 0.82 * clearK) * glowK;
+        float disc    = smoothstep(0.040, 0.024, dSun) * (1.0 - clouds * 0.86);
+
+        vec3 sunGlow = sunCol * (scatter + halo) * sunVis;
+        acc.rgb += sunGlow;
+        acc.a    = clamp(acc.a + clamp(scatter + halo * 0.6, 0.0, 0.45) * sunVis, 0.0, 1.0);
+
+        if (disc > 0.001) {
+            vec3  dCol = mix(sunCol, vec3(1.0, 0.99, 0.95), 0.65);
+            float dA   = disc * sunVis * mix(0.75, 0.95, themeLight);
+            acc = vec4(dCol * dA + acc.rgb * (1.0 - dA), dA + acc.a * (1.0 - dA));
+        }
+
+        // Subtle crepuscular sunbeams when partly cloudy
+        float beamBand = smoothstep(0.14, 0.42, clouds) * (1.0 - smoothstep(0.76, 0.96, clouds));
+        if (beamBand > 0.01) {
+            vec2  sd   = pAsp - sunAsp;
+            float ang  = atan(sd.y, sd.x);
+            float rays = 0.5 + 0.5 * sin(ang * 14.0 + u_time * 0.06) * cos(ang * 23.0 - u_time * 0.04);
+            rays = pow(clamp(rays, 0.0, 1.0), 3.0) * exp(-dSun * 1.8) * smoothstep(0.03, 0.14, dSun);
+            acc.rgb += sunCol * rays * beamBand * sunVis * mix(0.12, 0.20, themeLight);
+        }
+    }
+
+    // ── 4. Moving Moon with real lunar phase ──
+    float moonVis = smoothstep(-0.12, 0.10, moonElev) * smoothstep(0.30, -0.05, sunElev);
+    vec2  moonAsp = vec2(u_moon.x * aspect, u_moon.y);
+    float dMoon   = length(pAsp - moonAsp);
+    if (moonVis > 0.001) {
+        float clearK = 1.0 - clouds * 0.70;
+        float mRad   = 0.034;
+        float mHalo  = exp(-dMoon * 7.8) * 0.24 * moonVis * (0.25 + 0.75 * clearK);
+        acc.rgb += vec3(0.60, 0.72, 0.95) * mHalo;
+        if (dMoon < mRad * 1.15) {
+            vec2  q    = (pAsp - moonAsp) / mRad;
+            float r2   = dot(q, q);
+            float edge = smoothstep(1.03, 0.94, sqrt(r2));
+            if (edge > 0.0) {
+                float nz    = sqrt(max(1.0 - r2, 0.0));
+                vec3  N     = vec3(q.x, -q.y, nz);
+                float phA   = u_moon.w * 6.2831853;
+                vec3  sDir  = normalize(vec3(sin(phA), 0.12, -cos(phA)));
+                float lit   = smoothstep(-0.06, 0.16, dot(N, sDir));
+                float maria = fbm3(q * 3.8 + vec2(4.2, 1.9));
+                vec3  surf  = mix(vec3(0.68, 0.72, 0.78), vec3(0.95, 0.94, 0.90), smoothstep(0.30, 0.70, maria));
+                vec3  dark  = mix(u_bgc, vec3(0.10, 0.13, 0.20), 0.5) * (0.65 + 0.35 * maria);
+                vec3  mCol  = mix(dark, surf, lit);
+                float mA    = edge * moonVis * (1.0 - clouds * 0.72);
+                acc = vec4(mCol * mA + acc.rgb * (1.0 - mA), mA + acc.a * (1.0 - mA));
+            }
+        }
+    }
+
+    // ── 5. Theme-adapted multi-layer drifting clouds ──
+    if (clouds > 0.02) {
+        vec2 lightAsp = dayness > 0.15 || golden > 0.15 ? sunAsp : moonAsp;
+        vec2 lightDir = normalize(lightAsp - pAsp + vec2(1e-4));
+
+        // Dark theme: moody charcoal-slate bellies with soft silver/amber rims
+        vec3 darkLit  = mix(vec3(0.17, 0.21, 0.30), vec3(0.28, 0.33, 0.41), dayness);
+        darkLit       = mix(darkLit, vec3(0.56, 0.36, 0.26), golden * 0.75);
+        darkLit       = mix(darkLit, vec3(0.20, 0.23, 0.29), storm * 0.60);
+        vec3 darkShd  = mix(u_bgc * 0.65, vec3(0.05, 0.07, 0.11), 0.60) * (1.0 - storm * 0.30);
+
+        // Light theme: airy sunlit white tops with soft dove-grey undersides
+        vec3 lightLit = mix(vec3(0.48, 0.54, 0.66), vec3(0.95, 0.97, 0.99), dayness);
+        lightLit      = mix(lightLit, vec3(0.98, 0.76, 0.58), golden * 0.75);
+        lightLit      = mix(lightLit, vec3(0.64, 0.68, 0.73), storm * 0.60);
+        vec3 lightShd = mix(vec3(0.24, 0.28, 0.38), vec3(0.68, 0.73, 0.80), dayness);
+        lightShd      = mix(lightShd, vec3(0.40, 0.44, 0.50), storm * 0.65);
+
+        vec3 cloudLit = mix(darkLit, lightLit, themeLight);
+        vec3 cloudShd = mix(darkShd, lightShd, themeLight);
+        vec3 flashCol = vec3(0.75, 0.84, 1.0) * flash * mix(0.55, 0.85, themeLight);
+
+        // Clouds concentrate in the upper 75% of the screen and fade softly downward
+        float skyBand = 1.0 - smoothstep(0.32, 0.92, uv.y);
+
+        for (int i = 0; i < 2; i++) {
+            float fi     = float(i);
+            float scaleX = i == 0 ? 1.9 : 3.0;
+            float scaleY = i == 0 ? 4.4 : 5.6;
+            float speedK = i == 0 ? 0.48 : 1.05;
+            vec2  cp     = vec2(pAsp.x * scaleX - u_cloudOff * speedK + fi * 13.7, uv.y * scaleY + fi * 4.3);
+
+            float cov = i == 0 ? clouds * 0.82 : clamp(clouds * 1.02 - 0.12, 0.0, 1.0);
+            float d   = cloudDensity(cp, clamp(cov, 0.0, 1.0));
+            if (d <= 0.002)
+                continue;
+
+            // Free directional cloud shading via screen-space derivative (no second FBM pass!)
+            vec2  grad  = vec2(dFdx(d), dFdy(d)) * 18.0;
+            float shade = clamp(0.56 - dot(grad, lightDir) - uv.y * 0.20, 0.0, 1.0);
+
+            float dSrc   = length(pAsp - lightAsp);
+            float silver = exp(-dSrc * 4.0) * (1.0 - d * 0.65) * (dayness * 0.7 + golden * 1.1 + moonVis * 0.35);
+
+            vec3 cCol = mix(cloudShd, cloudLit, shade);
+            cCol += sunCol * silver * mix(0.28, 0.48, themeLight) + flashCol * (0.35 + 0.65 * d);
+
+            // Restrained, atmospheric alpha so clouds look layered and never overwhelm the desktop
+            float baseA  = i == 0 ? 0.22 : 0.28;
+            float layerA = d * skyBand * baseA * (0.60 + 0.40 * clouds) * mix(0.88, 1.05, themeLight);
+            acc = vec4(cCol * layerA + acc.rgb * (1.0 - layerA), layerA + acc.a * (1.0 - layerA));
+        }
+    }
+
+    // ── 6. Subtle theme-adapted atmospheric fog / mist ──
+    if (fog > 0.01) {
+        float fn   = fbm3(vec2(pAsp.x * 2.1 - u_cloudOff * 0.38, uv.y * 3.4 + u_time * 0.02));
+        float low  = smoothstep(0.20, 0.96, uv.y);
+        float mist = fog * (0.35 + 0.65 * low) * (0.65 + 0.35 * fn) * mix(0.32, 0.46, themeLight);
+        vec3  fCol = mix(mix(u_bgc, vec3(0.18, 0.22, 0.29), 0.55), vec3(0.76, 0.80, 0.85), themeLight);
+        fCol       = mix(fCol, mix(vec3(0.40, 0.30, 0.24), vec3(0.86, 0.72, 0.60), themeLight), golden * 0.45);
+        acc = vec4(fCol * mist + acc.rgb * (1.0 - mist), mist + acc.a * (1.0 - mist));
+    }
+
+    // Subtle lightning sky brighten
+    float fl = flash * mix(0.18, 0.28, themeLight) * (1.0 - uv.y * 0.5);
+    acc.rgb += vec3(0.70, 0.78, 0.96) * fl;
+    acc.a    = clamp(acc.a + fl * 0.35, 0.0, 1.0);
+
+    fragColor = acc;
 }
 )GLSL";
 }

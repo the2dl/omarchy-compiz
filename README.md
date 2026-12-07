@@ -27,10 +27,13 @@ shards fly in, the window springs out of the dock).
 unfold out from under the bar (or decode, pop, glide).
 
 **Desktop scenes**, one at a time: snow (piling up on window tops and along
-the bottom of the screen), rain (splashes, mist, lightning storms), the
-Matrix's digital rain, autumn leaves, cherry blossoms, fireflies, a starfield
-with shooting stars, and an aurora. Scenes pause on a monitor showing a
-fullscreen window, on the lock screen and while the display sleeps.
+the bottom of the screen), rain (splashes, mist, lightning storms), live
+**Follow weather** (tracks your local Open-Meteo conditions with a theme-adapted
+living sky, moving sun and real-phase moon, twinkling stars, drifting clouds,
+fog, rain and snow), the Matrix's digital rain, autumn leaves, cherry blossoms,
+fireflies, a starfield with shooting stars, and an aurora. Scenes pause on a
+monitor showing a fullscreen window, on the lock screen and while the display
+sleeps.
 
 **Water.** Click empty desktop and a ripple rolls across the wallpaper,
 really refracting it. In the rain, raindrops ripple it too.
@@ -167,6 +170,7 @@ All of them go in the `omarchy_compiz = { … }` block.
 | `ambient_amount`         | `normal`  | `light`, `normal`, `heavy`                                    |
 | `ambient_layer`          | `behind`  | leaves, blossoms, fireflies: `behind` or `front` (stars and aurora are always behind) |
 | `water`                  | `false`   | clicking the desktop ripples the wallpaper; raindrops too in the rain |
+| `follow_weather`         | `false`   | live local weather sky (sun/moon arc, real lunar phase, clouds, fog, rain/snow) |
 | `cursor_trail`           | `none`    | `sparkles`                                                    |
 | `cursor_find`            | `false`   | shake the mouse to show the pointer                           |
 | `firepaint`              | `false`   | hold Super+Shift and move the mouse to draw fire              |

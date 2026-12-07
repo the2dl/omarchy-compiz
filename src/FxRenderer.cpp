@@ -13,12 +13,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <random>
 
 using namespace Render;
 
-// corner(2) center(2) rand(1) bary(3) z(1) kind(1) sideN(2)
-static constexpr int MESH_STRIDE = 12;
+// corner(2) center(2) rand(1) edgeD(3) z(1) kind(1) sideN(2) size(1)
+static constexpr int MESH_STRIDE = 13;
 
 eEffect parseEffect(const std::string& raw) {
     std::string s = raw;
@@ -72,92 +73,369 @@ CBox effectDestBox(eEffect effect, const CBox& win, const CBox& whole, float sca
     }
 }
 
-std::vector<float> makeShatterMesh(float aspect, float seed) {
+namespace {
+    using Poly = std::vector<Vector2D>;
+
+    double polySignedArea(const Poly& p) {
+        double a = 0.0;
+        const size_t n = p.size();
+        for (size_t i = 0; i < n; ++i) {
+            const auto& u = p[i];
+            const auto& v = p[(i + 1) % n];
+            a += u.x * v.y - v.x * u.y;
+        }
+        return 0.5 * a;
+    }
+
+    Poly cleanPoly(const Poly& in) {
+        Poly out;
+        out.reserve(in.size());
+        for (const auto& p : in) {
+            if (out.empty() || std::hypot(p.x - out.back().x, p.y - out.back().y) > 1e-5)
+                out.push_back(p);
+        }
+        while (out.size() > 1 && std::hypot(out.front().x - out.back().x, out.front().y - out.back().y) <= 1e-5)
+            out.pop_back();
+        if (out.size() >= 3 && polySignedArea(out) < 0.0)
+            std::reverse(out.begin(), out.end());
+        return out;
+    }
+
+    // Keep half-plane nx*x + ny*y + c >= 0.
+    Poly clipHalfPlane(const Poly& in, double nx, double ny, double c) {
+        if (in.empty())
+            return {};
+        Poly out;
+        out.reserve(in.size() + 2);
+        const size_t n = in.size();
+        for (size_t i = 0; i < n; ++i) {
+            const auto&  a  = in[i];
+            const auto&  b  = in[(i + 1) % n];
+            const double da = nx * a.x + ny * a.y + c;
+            const double db = nx * b.x + ny * b.y + c;
+            const bool   ia = da >= -1e-9;
+            const bool   ib = db >= -1e-9;
+            if (ia)
+                out.push_back(a);
+            if (ia != ib) {
+                const double denom = da - db;
+                if (std::abs(denom) > 1e-12) {
+                    const double t = std::clamp(da / denom, 0.0, 1.0);
+                    out.push_back({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t});
+                }
+            }
+        }
+        return cleanPoly(out);
+    }
+
+    float glslHash1(float x) {
+        const double v = std::sin(sc<double>(x) * 127.1 + 3.7) * 43758.5453;
+        return sc<float>(v - std::floor(v));
+    }
+} // namespace
+
+std::vector<float> makeShatterMesh(float aspect, Vector2D impact, float seed) {
     std::mt19937                          rng(sc<uint32_t>(seed * 1000003.F) ^ 0x9E3779B9U);
     std::uniform_real_distribution<float> U(0.F, 1.F);
 
-    const int rows = 7;
-    const int cols = std::clamp(sc<int>(std::round(rows * aspect)), 4, 18);
+    const double   A    = std::clamp(sc<double>(aspect), 0.25, 6.0);
+    const Vector2D O    = {std::clamp(impact.x, 0.12, 0.88) * A, std::clamp(impact.y, 0.12, 0.88)};
+    const double   Rmax = std::max({
+        std::hypot(O.x, O.y),
+        std::hypot(A - O.x, O.y),
+        std::hypot(A - O.x, 1.0 - O.y),
+        std::hypot(O.x, 1.0 - O.y),
+    });
+    constexpr double TAU = 6.28318530717958647692;
 
-    // jittered lattice; the border stays straight so the window edge is intact
-    std::vector<Vector2D> pts((cols + 1) * (rows + 1));
-    for (int j = 0; j <= rows; ++j) {
-        for (int i = 0; i <= cols; ++i) {
-            double x = sc<double>(i) / cols;
-            double y = sc<double>(j) / rows;
-            if (i > 0 && i < cols)
-                x += (U(rng) - 0.5) * 0.76 / cols;
-            if (j > 0 && j < rows)
-                y += (U(rng) - 0.5) * 0.76 / rows;
-            pts[j * (cols + 1) + i] = {x, y};
+    // 1. Seed organic Voronoi fracture sites (zero dartboard rings or regular grids):
+    //    - Tight crystalline cluster around the fracture origin O
+    //    - Clusters flanking 6-8 jagged meandering primary stress fault lines
+    //    - Stratified jittered organic background sites across the rest of the pane
+    std::vector<Vector2D> sites;
+    sites.reserve(340);
+
+    auto tryAddSite = [&](Vector2D p, double minDist) {
+        if (p.x < 0.004 || p.x > A - 0.004 || p.y < 0.004 || p.y > 0.996)
+            return;
+        const double md2 = minDist * minDist;
+        for (const auto& q : sites) {
+            const double dx = p.x - q.x, dy = p.y - q.y;
+            if (dx * dx + dy * dy < md2)
+                return;
+        }
+        sites.push_back(p);
+    };
+
+    // Crushed core near impact
+    tryAddSite(O, 0.001);
+    for (int k = 0; k < 38; ++k) {
+        const double ang = U(rng) * TAU;
+        const double rad = std::pow(U(rng), 1.45) * Rmax * 0.26;
+        tryAddSite({O.x + std::cos(ang) * rad, O.y + std::sin(ang) * rad}, 0.016);
+    }
+
+    // 7 jagged primary stress fault lines radiating organically from O
+    const int    nFaults = 7;
+    const double baseAng = U(rng) * TAU;
+    for (int f = 0; f < nFaults; ++f) {
+        double   ang = baseAng + (f + (U(rng) - 0.5) * 0.55) * (TAU / nFaults);
+        Vector2D cur = O;
+        for (int step = 1; step <= 11; ++step) {
+            const double ds = (0.045 + 0.035 * U(rng)) * Rmax;
+            ang += (U(rng) - 0.5) * 0.42;
+            cur = {cur.x + std::cos(ang) * ds, cur.y + std::sin(ang) * ds};
+            if (cur.x < -0.05 || cur.x > A + 0.05 || cur.y < -0.05 || cur.y > 1.05)
+                break;
+            // Pairs of sites flanking each fault produce crisp, jagged cleavage cracks
+            const Vector2D perp{-std::sin(ang), std::cos(ang)};
+            const double   off = (0.016 + 0.022 * U(rng)) * (1.0 + 0.35 * step / 11.0);
+            tryAddSite(cur + perp * off, 0.018);
+            if (U(rng) < 0.72F)
+                tryAddSite(cur - perp * off, 0.018);
         }
     }
 
-    std::vector<float> out;
-    out.reserve(sc<size_t>(cols * rows * 6 * 24 * MESH_STRIDE));
-
-    // Each shard is a prism: front face, back face, and three edge walls.
-    const auto emitTri = [&](const Vector2D& a, const Vector2D& b, const Vector2D& c) {
-        const Vector2D center = (a + b + c) / 3.0;
-        const float    r      = U(rng);
-        const auto     vert   = [&](const Vector2D& p, std::array<float, 3> bary, float z, float kind, Vector2D n) {
-            out.insert(out.end(), {sc<float>(p.x), sc<float>(p.y), sc<float>(center.x), sc<float>(center.y), r, bary[0], bary[1], bary[2], z, kind, sc<float>(n.x),
-                                   sc<float>(n.y)});
-        };
-
-        const Vector2D V[3] = {a, b, c};
-        for (int k = 0; k < 3; ++k)
-            vert(V[k], {k == 0 ? 1.F : 0.F, k == 1 ? 1.F : 0.F, k == 2 ? 1.F : 0.F}, 1.F, 0.F, {});
-        for (int k = 0; k < 3; ++k)
-            vert(V[k], {k == 0 ? 1.F : 0.F, k == 1 ? 1.F : 0.F, k == 2 ? 1.F : 0.F}, -1.F, 1.F, {});
-
-        for (int k = 0; k < 3; ++k) {
-            const Vector2D P0 = V[k], P1 = V[(k + 1) % 3];
-            // outward normal in pixel-proportional space
-            Vector2D e = {(P1.x - P0.x) * aspect, P1.y - P0.y};
-            Vector2D n = {e.y, -e.x};
-            const Vector2D mid = {((P0.x + P1.x) / 2.0 - center.x) * aspect, (P0.y + P1.y) / 2.0 - center.y};
-            if (n.x * mid.x + n.y * mid.y < 0)
-                n = n * -1.0;
-            const double len = std::sqrt(n.x * n.x + n.y * n.y);
-            n                = len > 1e-9 ? n / len : Vector2D{0, 1};
-            const std::array<float, 3> ONE = {1.F, 1.F, 1.F};
-            vert(P0, ONE, 1.F, 2.F, n);
-            vert(P1, ONE, 1.F, 2.F, n);
-            vert(P1, ONE, -1.F, 2.F, n);
-            vert(P0, ONE, 1.F, 2.F, n);
-            vert(P1, ONE, -1.F, 2.F, n);
-            vert(P0, ONE, -1.F, 2.F, n);
+    // Organic background sites filling the pane evenly without grid regularity
+    const int bgRows = 12;
+    const int bgCols = std::clamp(sc<int>(std::round(bgRows * A)), 6, 26);
+    for (int j = 0; j < bgRows; ++j) {
+        for (int i = 0; i < bgCols; ++i) {
+            const double x = (i + 0.1 + 0.8 * U(rng)) * (A / bgCols);
+            const double y = (j + 0.1 + 0.8 * U(rng)) * (1.0 / bgRows);
+            tryAddSite({x, y}, 0.024);
         }
+    }
+
+    // 2. Compute exact clipped 2D Voronoi cells via nearest-neighbor bisector clipping.
+    struct SShard {
+        Poly     poly; // aspect-space [0..A] x [0..1]
+        Vector2D centroid;
+        double   area   = 0.0;
+        float    size   = 0.F;
+        float    rand   = 0.F;
+        float    zOrder = 0.F;
     };
 
-    // half the triangles get split again around a random interior point,
-    // so the shards come out irregular instead of a visible grid
-    const auto emitShard = [&](const Vector2D& a, const Vector2D& b, const Vector2D& c) {
-        if (U(rng) < 0.5F) {
-            emitTri(a, b, c);
+    std::vector<SShard> shards;
+    shards.reserve(sites.size() * 2);
+
+    auto pushFinal = [&](Poly p) {
+        p = cleanPoly(p);
+        if (p.size() < 3)
+            return;
+        const double area = polySignedArea(p);
+        if (area < 1.5e-6)
+            return;
+
+        Vector2D c{0.0, 0.0};
+        for (const auto& v : p)
+            c = c + v;
+        c = c / sc<double>(p.size());
+
+        const float r     = U(rng);
+        const float sz    = sc<float>(std::sqrt(area));
+        const float rNorm = sc<float>(std::clamp(std::hypot(c.x - O.x, c.y - O.y) / std::max(Rmax, 1e-4), 0.0, 1.0));
+        const float small = std::clamp(1.F - sz / 0.095F, 0.F, 1.F);
+        // Must match zFrac ordering in SHATTER_VERT (receding first, closer on top).
+        const float core  = std::pow(1.F - rNorm, 1.35F);
+        const float zVel  = -0.04F + 0.24F * core + 0.12F * glslHash1(r * 4.4F) + 0.06F * small;
+
+        shards.push_back(SShard{std::move(p), c, area, sz, r, zVel});
+    };
+
+    // Occasional sharp diagonal cleavage split on larger cells for realistic glass daggers
+    std::function<void(Poly, int)> maybeSplit = [&](Poly p, int depth) {
+        p = cleanPoly(p);
+        if (p.size() < 3)
+            return;
+        const double area = polySignedArea(p);
+        if (area < 1.5e-6)
+            return;
+
+        Vector2D c{0.0, 0.0};
+        for (const auto& v : p)
+            c = c + v;
+        c = c / sc<double>(p.size());
+
+        const double dNorm   = std::clamp(std::hypot(c.x - O.x, c.y - O.y) / std::max(Rmax, 1e-4), 0.0, 1.0);
+        const double maxArea = (0.0012 + 0.0046 * std::pow(dNorm, 1.25)) * (0.72 + 0.56 * U(rng));
+
+        if (depth >= 2 || (area <= maxArea && p.size() <= 6)) {
+            pushFinal(std::move(p));
             return;
         }
-        float u = U(rng) * 0.6F + 0.2F, v = U(rng) * (1.F - u) * 0.8F + 0.1F;
-        const Vector2D p = a + (b - a) * u + (c - a) * v;
-        emitTri(a, b, p);
-        emitTri(b, c, p);
-        emitTri(c, a, p);
+
+        const double cutAng = U(rng) * TAU;
+        const double nx     = -std::sin(cutAng);
+        const double ny     = std::cos(cutAng);
+        const double off    = (U(rng) - 0.5) * 0.22 * std::sqrt(area);
+        const double lineC  = -(nx * c.x + ny * c.y) + off;
+
+        Poly left  = clipHalfPlane(p, nx, ny, lineC);
+        Poly right = clipHalfPlane(p, -nx, -ny, -lineC);
+        if (left.size() < 3 || right.size() < 3 || polySignedArea(left) < area * 0.14 || polySignedArea(right) < area * 0.14) {
+            pushFinal(std::move(p));
+            return;
+        }
+        maybeSplit(std::move(left), depth + 1);
+        maybeSplit(std::move(right), depth + 1);
     };
 
-    for (int j = 0; j < rows; ++j) {
-        for (int i = 0; i < cols; ++i) {
-            const auto& p00 = pts[j * (cols + 1) + i];
-            const auto& p10 = pts[j * (cols + 1) + i + 1];
-            const auto& p01 = pts[(j + 1) * (cols + 1) + i];
-            const auto& p11 = pts[(j + 1) * (cols + 1) + i + 1];
-            if (U(rng) < 0.5F) {
-                emitShard(p00, p10, p11);
-                emitShard(p00, p11, p01);
-            } else {
-                emitShard(p00, p10, p01);
-                emitShard(p10, p11, p01);
+    const size_t                        N = sites.size();
+    std::vector<std::pair<double, int>> order;
+    order.reserve(N);
+
+    for (size_t i = 0; i < N; ++i) {
+        const auto& si = sites[i];
+        order.clear();
+        for (size_t j = 0; j < N; ++j) {
+            if (i == j)
+                continue;
+            const double dx = sites[j].x - si.x;
+            const double dy = sites[j].y - si.y;
+            order.emplace_back(dx * dx + dy * dy, sc<int>(j));
+        }
+        const size_t kNear = std::min<size_t>(order.size(), 36);
+        std::nth_element(order.begin(), order.begin() + kNear, order.end());
+        std::sort(order.begin(), order.begin() + kNear);
+
+        Poly cell = {{0.0, 0.0}, {A, 0.0}, {A, 1.0}, {0.0, 1.0}};
+        for (size_t k = 0; k < kNear && cell.size() >= 3; ++k) {
+            // Early out: if neighbor is further than 2x the farthest cell vertex,
+            // its bisector cannot intersect the cell.
+            double maxR2 = 0.0;
+            for (const auto& v : cell) {
+                const double vx = v.x - si.x, vy = v.y - si.y;
+                maxR2 = std::max(maxR2, vx * vx + vy * vy);
             }
+            if (order[k].first > 4.05 * maxR2)
+                break;
+
+            const auto&    sj  = sites[order[k].second];
+            const Vector2D mid = (si + sj) * 0.5;
+            const double   nx  = si.x - sj.x; // points toward si
+            const double   ny  = si.y - sj.y;
+            const double   c   = -(nx * mid.x + ny * mid.y);
+            cell               = clipHalfPlane(cell, nx, ny, c);
+        }
+
+        if (cell.size() >= 3)
+            maybeSplit(std::move(cell), 0);
+    }
+
+    // 3. Back-to-front painter's sort so nearer shards overlap farther ones cleanly.
+    std::sort(shards.begin(), shards.end(), [](const SShard& a, const SShard& b) { return a.zOrder < b.zOrder; });
+
+    std::vector<float> out;
+    out.reserve(shards.size() * 54 * MESH_STRIDE + 240 * 3 * MESH_STRIDE);
+
+    const auto emitVert = [&](const Vector2D& aspectPos, const Vector2D& aspectCenter, float r, std::array<float, 3> edgeD, float z, float kind, Vector2D n, float sz) {
+        out.insert(out.end(), {
+                                  sc<float>(aspectPos.x / A),
+                                  sc<float>(aspectPos.y),
+                                  sc<float>(aspectCenter.x / A),
+                                  sc<float>(aspectCenter.y),
+                                  r,
+                                  edgeD[0],
+                                  edgeD[1],
+                                  edgeD[2],
+                                  z,
+                                  kind,
+                                  sc<float>(n.x),
+                                  sc<float>(n.y),
+                                  sz,
+                              });
+    };
+
+    // 4. Emit each convex Voronoi glass shard as a crisp 3D prism:
+    //    - Front & back faces carry exact edge distances AND outward edge normal
+    //      in a_sideN so the fragment shader computes real directional 3D bevels!
+    //    - Perimeter glass thickness walls around the true polygon boundary.
+    for (const auto& sh : shards) {
+        const auto&  P = sh.poly;
+        const size_t M = P.size();
+        const auto&  C = sh.centroid;
+
+        std::vector<Vector2D> inN(M);
+        std::vector<Vector2D> outN(M);
+        for (size_t i = 0; i < M; ++i) {
+            const auto&    a   = P[i];
+            const auto&    b   = P[(i + 1) % M];
+            const Vector2D e   = b - a;
+            const double   len = std::hypot(e.x, e.y);
+            Vector2D       in  = len > 1e-9 ? Vector2D{-e.y / len, e.x / len} : Vector2D{0.0, 1.0};
+            if ((C.x - a.x) * in.x + (C.y - a.y) * in.y < 0.0)
+                in = in * -1.0;
+            inN[i]  = in;
+            outN[i] = in * -1.0;
+        }
+
+        const auto distToEdge = [&](size_t ei, const Vector2D& q) -> float {
+            const Vector2D d = q - P[ei];
+            return sc<float>(std::max(0.0, d.x * inN[ei].x + d.y * inN[ei].y));
+        };
+
+        for (size_t i = 0; i < M; ++i) {
+            const size_t   next = (i + 1) % M;
+            const size_t   prev = (i + M - 1) % M;
+            const Vector2D V[3] = {C, P[i], P[next]};
+
+            auto edgeVec = [&](const Vector2D& q) -> std::array<float, 3> {
+                return {distToEdge(i, q), distToEdge(prev, q), distToEdge(next, q)};
+            };
+
+            // Front face (kind = 0, z = +1) with true outward edge normal for 3D bevels
+            for (int k = 0; k < 3; ++k)
+                emitVert(V[k], C, sh.rand, edgeVec(V[k]), 1.F, 0.F, outN[i], sh.size);
+
+            // Back face (kind = 1, z = -1)
+            for (int k = 0; k < 3; ++k)
+                emitVert(V[k], C, sh.rand, edgeVec(V[k]), -1.F, 1.F, outN[i], sh.size);
+        }
+
+        // Perimeter glass edge walls (kind = 2)
+        for (size_t i = 0; i < M; ++i) {
+            const auto&                P0 = P[i];
+            const auto&                P1 = P[(i + 1) % M];
+            const auto&                N  = outN[i];
+            const std::array<float, 3> Z3 = {0.F, 0.F, 0.F};
+            emitVert(P0, C, sh.rand, Z3, 1.F, 2.F, N, sh.size);
+            emitVert(P1, C, sh.rand, Z3, 1.F, 2.F, N, sh.size);
+            emitVert(P1, C, sh.rand, Z3, -1.F, 2.F, N, sh.size);
+            emitVert(P0, C, sh.rand, Z3, 1.F, 2.F, N, sh.size);
+            emitVert(P1, C, sh.rand, Z3, -1.F, 2.F, N, sh.size);
+            emitVert(P0, C, sh.rand, Z3, -1.F, 2.F, N, sh.size);
+        }
+    }
+
+    // 5. Ultra-fine specular glass dust slivers (kind = 3), twinkling sharply when
+    //    their spinning facet catches the light. Invisible at t=0.
+    if (!shards.empty()) {
+        constexpr int N_SPLINTERS = 240;
+        for (int s = 0; s < N_SPLINTERS; ++s) {
+            const auto&  sh  = shards[sc<size_t>(U(rng) * shards.size()) % shards.size()];
+            const size_t ei  = sc<size_t>(U(rng) * sh.poly.size()) % sh.poly.size();
+            const auto&  a   = sh.poly[ei];
+            const auto&  b   = sh.poly[(ei + 1) % sh.poly.size()];
+            const Vector2D pos = a + (b - a) * sc<double>(U(rng));
+
+            const float    r   = U(rng);
+            const double   len = 0.0018 + 0.0044 * U(rng);
+            const double   wid = len * (0.22 + 0.28 * U(rng));
+            const double   ang = U(rng) * TAU;
+            const Vector2D u{std::cos(ang), std::sin(ang)};
+            const Vector2D v{-u.y, u.x};
+
+            const Vector2D q0 = pos + u * (len * 0.65);
+            const Vector2D q1 = pos - u * (len * 0.45) + v * (wid * 0.55);
+            const Vector2D q2 = pos - u * (len * 0.35) - v * (wid * 0.55);
+            const float    sz = sc<float>(len);
+
+            const std::array<float, 3> E0 = {0.F, 0.F, 0.F};
+            emitVert(q0, pos, r, E0, 0.F, 3.F, {}, sz);
+            emitVert(q1, pos, r, E0, 0.F, 3.F, {}, sz);
+            emitVert(q2, pos, r, E0, 0.F, 3.F, {}, sz);
         }
     }
 
@@ -185,6 +463,7 @@ bool CFxRenderer::build(SProgram& prog, const std::string& vert, const std::stri
     prog.scale     = glGetUniformLocation(P, "u_scale");
     prog.target    = glGetUniformLocation(P, "u_target");
     prog.impact    = glGetUniformLocation(P, "u_impact");
+    prog.shadow    = glGetUniformLocation(P, "u_shadow");
     prog.tex2          = glGetUniformLocation(P, "tex2");
     prog.content       = glGetUniformLocation(P, "u_content");
     prog.round         = glGetUniformLocation(P, "u_round");
@@ -197,6 +476,7 @@ bool CFxRenderer::build(SProgram& prog, const std::string& vert, const std::stri
     prog.aZ        = glGetAttribLocation(P, "a_z");
     prog.aKind     = glGetAttribLocation(P, "a_kind");
     prog.aSideN    = glGetAttribLocation(P, "a_sideN");
+    prog.aSize     = glGetAttribLocation(P, "a_size");
     prog.accent    = glGetUniformLocation(P, "u_accent");
     prog.accent2   = glGetUniformLocation(P, "u_accent2");
     prog.bgc       = glGetUniformLocation(P, "u_bgc");
@@ -251,6 +531,8 @@ bool CFxRenderer::ensureInit() {
     ok &= build(m_splash, Shaders::QUAD_VERT, COMMON + Shaders::SPLASH_FRAG);
     ok &= build(m_matrix, Shaders::QUAD_VERT, COMMON + Shaders::MATRIX_FRAG);
     ok &= build(m_ambient, Shaders::QUAD_VERT, COMMON + Shaders::AMBIENT_FRAG);
+    ok &= build(m_sky, Shaders::QUAD_VERT, COMMON + Shaders::SKY_FRAG);
+    ok &= build(m_blit, Shaders::QUAD_VERT, COMMON + Shaders::BLIT_FRAG);
     ok &= build(m_sparkle, Shaders::QUAD_VERT, COMMON + Shaders::SPARKLE_FRAG);
     ok &= build(m_ring, Shaders::QUAD_VERT, COMMON + Shaders::RING_FRAG);
     ok &= build(m_firepaint, Shaders::QUAD_VERT, COMMON + Shaders::FIREPAINT_FRAG);
@@ -283,6 +565,7 @@ bool CFxRenderer::ensureInit() {
     attrib(SH.aZ, 1, 8);
     attrib(SH.aKind, 1, 9);
     attrib(SH.aSideN, 2, 10);
+    attrib(SH.aSize, 1, 12);
     glBindVertexArray(0);
     GL::g_pHyprOpenGL->bindArrayBuffer(0);
 
@@ -300,6 +583,8 @@ void CFxRenderer::destroy() {
     m_splash = SProgram{};
     m_matrix    = SProgram{};
     m_ambient   = SProgram{};
+    m_sky       = SProgram{};
+    m_blit      = SProgram{};
     m_sparkle   = SProgram{};
     m_ring      = SProgram{};
     m_firepaint = SProgram{};
@@ -311,6 +596,14 @@ void CFxRenderer::destroy() {
     m_waterFbo  = 0;
     m_waterTex  = 0;
     m_waterSize = {};
+    if (m_skyFbo)
+        glDeleteFramebuffers(1, &m_skyFbo);
+    if (m_skyTex)
+        glDeleteTextures(1, &m_skyTex);
+    m_skyFbo        = 0;
+    m_skyTex        = 0;
+    m_skySize       = {};
+    m_skyLastRender = -1.F;
     if (m_glyphAtlas)
         glDeleteTextures(1, &m_glyphAtlas);
     m_glyphAtlas = 0;
@@ -320,6 +613,7 @@ void CFxRenderer::destroy() {
         glDeleteVertexArrays(1, &m_meshVao);
     m_meshVbo     = 0;
     m_meshVao     = 0;
+    m_lastMeshId  = 0;
     m_initialized = false;
 }
 
@@ -393,6 +687,8 @@ void CFxRenderer::draw(CRenderContext& ctx, SP<ITexture> tex, const SFxParams& p
     glUniform1f(PROG.scale, p.scale);
     glUniform2f(PROG.target, p.target.x, p.target.y);
     glUniform2f(PROG.impact, p.impact.x, p.impact.y);
+    if (PROG.shadow >= 0)
+        glUniform1f(PROG.shadow, 0.F);
     glUniform3f(PROG.accent, p.accent[0], p.accent[1], p.accent[2]);
     glUniform3f(PROG.accent2, p.accent2[0], p.accent2[1], p.accent2[2]);
     glUniform3f(PROG.bgc, p.bg[0], p.bg[1], p.bg[2]);
@@ -403,7 +699,10 @@ void CFxRenderer::draw(CRenderContext& ctx, SP<ITexture> tex, const SFxParams& p
     if (SHATTER) {
         glBindVertexArray(m_meshVao);
         GL->bindArrayBuffer(m_meshVbo);
-        glBufferData(GL_ARRAY_BUFFER, p.mesh->size() * sizeof(float), p.mesh->data(), GL_STREAM_DRAW);
+        if (p.meshId == 0 || p.meshId != m_lastMeshId) {
+            glBufferData(GL_ARRAY_BUFFER, p.mesh->size() * sizeof(float), p.mesh->data(), GL_STATIC_DRAW);
+            m_lastMeshId = p.meshId;
+        }
         count = sc<GLsizei>(p.mesh->size() / MESH_STRIDE);
         mode  = GL_TRIANGLES;
     } else
@@ -411,6 +710,11 @@ void CFxRenderer::draw(CRenderContext& ctx, SP<ITexture> tex, const SFxParams& p
 
     ctx.m_data.damage.forEachRect([&](const auto& RECT) {
         GL->scissor(ctx, &RECT, ctx.m_data.transformDamage);
+        if (SHATTER && PROG.shadow >= 0 && p.t > 0.01F) {
+            glUniform1f(PROG.shadow, 1.F);
+            glDrawArrays(mode, 0, count);
+            glUniform1f(PROG.shadow, 0.F);
+        }
         glDrawArrays(mode, 0, count);
     });
 
@@ -880,4 +1184,87 @@ void CFxRenderer::drawWater(CRenderContext& ctx, const SWaterParams& p) {
     drawQuad(ctx, m_water);
     glBindTexture(GL_TEXTURE_2D, 0);
     GL->blend(true);
+}
+
+void CFxRenderer::drawSky(CRenderContext& ctx, const SSkyParams& p) {
+    if (!ensureInit() || !m_sky.shader || !m_blit.shader)
+        return;
+
+    CBox box = p.box;
+    ctx.m_data.renderModif.applyToBox(box);
+    if (box.w < 1 || box.h < 1)
+        return;
+
+    // Render atmospheric sky/clouds into a 1/4-scale offscreen FBO at ~20 FPS
+    // (16x fewer pixels on 5K displays!) and bilinearly composite onto the monitor.
+    const int      SW     = std::max(64, sc<int>(box.w / 4.0));
+    const int      SH     = std::max(64, sc<int>(box.h / 4.0));
+    const Vector2D TARGET = {sc<double>(SW), sc<double>(SH)};
+    const auto&    GL     = GL::g_pHyprOpenGL;
+
+    bool dirty = !m_skyTex || m_skySize != TARGET || m_skyLastRender < 0.F || std::abs(p.time - m_skyLastRender) >= 0.05F || p.flash > 0.01F;
+    if (dirty) {
+        GLint prevFb = 0;
+        GLint prevVp[4]{0, 0, 0, 0};
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFb);
+        glGetIntegerv(GL_VIEWPORT, prevVp);
+
+        if (!m_skyTex || m_skySize != TARGET) {
+            if (!m_skyTex)
+                glGenTextures(1, &m_skyTex);
+            glBindTexture(GL_TEXTURE_2D, m_skyTex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, SW, SH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            if (!m_skyFbo)
+                glGenFramebuffers(1, &m_skyFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, m_skyFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_skyTex, 0);
+            m_skySize = TARGET;
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, m_skyFbo);
+        glViewport(0, 0, SW, SH);
+        GL->disableScissor();
+        GL->blend(false);
+
+        // Map pos (0,0)..(1,1) -> NDC (-1,+1)..(+1,-1) so texture v=1 is sky top
+        static constexpr std::array<GLfloat, 9> NDC_MAT = {
+            2.F,  0.F, -1.F,
+            0.F, -2.F,  1.F,
+            0.F,  0.F,  1.F,
+        };
+        GL->useShader(m_sky.shader);
+        m_sky.shader->setUniformMatrix3fv(SHADER_PROJ, 1, GL_TRUE, NDC_MAT);
+        glUniform4f(m_sky.dest, 0.F, 0.F, sc<float>(SW), sc<float>(SH));
+        glUniform4f(m_sky.area, 0.F, 0.F, sc<float>(SW), sc<float>(SH));
+        glUniform4f(loc(m_sky, "u_sun"), p.sunX, p.sunY, p.sunElev, 0.F);
+        glUniform4f(loc(m_sky, "u_moon"), p.moonX, p.moonY, p.moonElev, p.moonPhase);
+        glUniform4f(loc(m_sky, "u_weather"), p.clouds, p.fog, p.storm, p.flash);
+        glUniform1f(loc(m_sky, "u_cloudOff"), p.cloudOff);
+        glUniform3f(m_sky.bgc, p.bg[0], p.bg[1], p.bg[2]);
+        glUniform3f(m_sky.accent, p.accent[0], p.accent[1], p.accent[2]);
+        glUniform1f(m_sky.scale, std::max(p.scale * 0.35F, 0.75F));
+        glUniform1f(m_sky.time, p.time);
+
+        glBindVertexArray(m_sky.shader->getUniformLocation(SHADER_SHADER_VAO));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(0);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, prevFb);
+        glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+        m_skyLastRender = p.time;
+    }
+
+    GL->blend(true);
+    GL->blendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    bindQuad(ctx, m_blit, box);
+    GL->setActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_skyTex);
+    m_blit.shader->setUniformInt(SHADER_TEX, 0);
+    glUniform4f(m_blit.area, box.x, box.y, box.w, box.h);
+    drawQuad(ctx, m_blit);
+    glBindTexture(GL_TEXTURE_2D, 0);
 }

@@ -43,6 +43,7 @@ check-version:
 install: build
 	install -Dm755 $(BUILD_DIR)/$(PLUGIN) $(TARGET)
 	install -Dm755 tools/omarchy-compiz-ctl $(BIN_DIR)/omarchy-compiz-ctl
+	install -Dm755 tools/omarchy-compiz-weather $(BIN_DIR)/omarchy-compiz-weather
 	rm -rf $(WIDGET_DIR) && mkdir -p $(dir $(WIDGET_DIR)) && cp -r shell-plugin $(WIDGET_DIR)
 	@echo "Installed $(TARGET)"
 
@@ -58,7 +59,7 @@ unload:
 
 uninstall:
 	-hyprctl plugin unload $(TARGET) >/dev/null 2>&1
-	rm -f $(TARGET) $(BIN_DIR)/omarchy-compiz-ctl
+	rm -f $(TARGET) $(BIN_DIR)/omarchy-compiz-ctl $(BIN_DIR)/omarchy-compiz-weather
 	rm -rf $(WIDGET_DIR)
 	tools/install-menu --remove
 	@echo "Removed. Take the hl.plugin.load line and omarchy_compiz block out of looknfeel.lua yourself."

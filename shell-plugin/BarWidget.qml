@@ -21,6 +21,8 @@ Panel {
   implicitHeight: button.implicitHeight
 
   readonly property string ctl: Quickshell.env("HOME") + "/.local/bin/omarchy-compiz-ctl"
+  readonly property string weatherBin: Quickshell.env("HOME") + "/.local/bin/omarchy-compiz-weather"
+  property string weatherSummary: ""
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color background: bar ? bar.background : Commons.Color.background
@@ -59,7 +61,7 @@ Panel {
     ambient_layer: ["behind", "front"],
     cursor_trail: ["none", "sparkles"]
   })
-  readonly property var bools: ["enabled", "snow", "rain", "matrix", "wobbly", "cursor_find", "firepaint", "water"]
+  readonly property var bools: ["enabled", "snow", "rain", "matrix", "wobbly", "cursor_find", "firepaint", "water", "follow_weather"]
 
   function accept(parsed) {
     var out = {}
@@ -87,7 +89,21 @@ Panel {
     refreshLater.restart()
   }
 
-  function refresh() { if (!dumpProc.running) dumpProc.running = true }
+  function refresh() {
+    if (!dumpProc.running) dumpProc.running = true
+    if (!weatherProc.running) weatherProc.running = true
+  }
+
+  Process {
+    id: weatherProc
+    command: [root.weatherBin, "--status"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var s = text.trim()
+        if (s !== "") root.weatherSummary = s
+      }
+    }
+  }
 
   Process {
     id: dumpProc
@@ -108,12 +124,22 @@ Panel {
   Component.onCompleted: refresh()
 
   readonly property bool fxOn: val("enabled", true)
+  readonly property bool followWeather: val("follow_weather", false)
   readonly property string desktop: val("matrix", false) ? "matrix" : val("snow", false) ? "snow" : val("rain", false) ? "rain"
     : val("ambient", "none") !== "none" ? val("ambient", "none") : "off"
-  readonly property var switchRows: ["water", "sparkles", "cursor_find", "firepaint"]
+  readonly property var switchRows: ["follow_weather", "water", "sparkles", "cursor_find", "firepaint"]
   function switchValue(key) { return key === "sparkles" ? val("cursor_trail", "none") === "sparkles" : val(key, false) }
   function flip(key) {
     if (key === "sparkles") set("cursor_trail", switchValue(key) ? "none" : "sparkles")
+    else if (key === "follow_weather") {
+      var nextOn = !switchValue(key)
+      if (nextOn) {
+        set("follow_weather", true, "snow", false, "rain", false, "matrix", false, "ambient", "none")
+        Quickshell.execDetached([root.weatherBin])
+      } else {
+        set("follow_weather", false)
+      }
+    }
     else set(key, !switchValue(key))
   }
   readonly property string speed: {
@@ -163,7 +189,7 @@ Panel {
     case "speed": set("duration_ms", Number(v)); break
     case "wobble": if (v === "off") set("wobbly", false); else set("wobbly", true, "wobbly_style", v); break
     case "desktop":
-      set("snow", v === "snow", "rain", v === "rain", "matrix", v === "matrix",
+      set("follow_weather", false, "snow", v === "snow", "rain", v === "rain", "matrix", v === "matrix",
           "ambient", ["leaves", "blossoms", "fireflies", "stars", "aurora"].indexOf(v) >= 0 ? v : "none")
       break
     case "workspace_motion":
@@ -190,9 +216,11 @@ Panel {
     if (!loaded) return rows
     rows.push("open_effect", "close_effect")
     if ("panel_effect" in fx) rows.push("panel_effect")
-    rows.push("speed", "wobble", "workspace_motion", "desktop")
-    rows = rows.concat(weatherRows)
-    if ("water" in fx) rows = rows.concat(switchRows)
+    rows.push("speed", "wobble", "workspace_motion")
+    if ("follow_weather" in fx) rows.push("follow_weather")
+    rows.push("desktop")
+    if (!followWeather) rows = rows.concat(weatherRows)
+    if ("water" in fx) rows = rows.concat(["water", "sparkles", "cursor_find", "firepaint"])
     return rows.concat(["preview"])
   }
   onCursorRowsChanged: if (cursorRows.indexOf(cursorRow) < 0) cursorRow = "desktop"
@@ -548,12 +576,22 @@ Panel {
               spacing: Style.space(4)
               SectionTitle { text: strings.t("section.desktop") }
 
+              SwitchRow { rowKey: "follow_weather"; visible: "follow_weather" in root.fx; label: strings.t("row.follow_weather"); hint: strings.t("hint.follow_weather") }
+              Txt {
+                visible: root.followWeather && root.weatherSummary !== ""
+                width: parent.width - root.rowInset * 2
+                x: root.rowInset
+                font.pixelSize: Style.font.bodySmall
+                opacity: 0.72
+                text: root.weatherSummary
+              }
+
               DropdownRow { rowKey: "desktop"; label: strings.t("row.scene"); hint: strings.t("hint.scene") }
 
               Column {
                 width: parent.width
                 spacing: Style.space(2)
-                visible: root.desktop !== "off"
+                visible: !root.followWeather && root.desktop !== "off"
                 DropdownRow { rowKey: "snow_amount"; visible: root.desktop === "snow"; label: strings.t("row.amount") }
                 ChoiceRow { rowKey: "snow_wind"; visible: root.desktop === "snow"; label: strings.t("row.wind") }
                 ChoiceRow { rowKey: "snow_layer"; visible: root.desktop === "snow"; label: strings.t("row.layer") }

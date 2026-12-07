@@ -37,7 +37,8 @@ struct SFxParams {
     CBox                      dest;         // quad box (quad effects)
     Vector2D                  target;       // lamp target
     Vector2D                  impact;       // shatter impact, window-normalized
-    const std::vector<float>* mesh = nullptr;
+    const std::vector<float>* mesh   = nullptr;
+    uint64_t                  meshId = 0;
 
     // optional content layer (see Shaders.hpp)
     SP<Render::ITexture>      content;
@@ -59,7 +60,7 @@ double burnFlameHeight(double winH, double scale);
 CBox               effectDestBox(eEffect effect, const CBox& win, const CBox& whole, float scale);
 bool               effectNeedsWholeOutput(eEffect effect);
 
-std::vector<float> makeShatterMesh(float aspect, float seed);
+std::vector<float> makeShatterMesh(float aspect, Vector2D impact, float seed);
 
 // Falling snow over a whole monitor. Layers go far -> near.
 struct SSnowLayer {
@@ -177,11 +178,32 @@ struct SWaterParams {
     std::vector<SRipple> ripples;
 };
 
+struct SSkyParams {
+    CBox  box; // monitor, target px
+    float scale     = 1.F;
+    float time      = 0.F;
+    float sunX      = 0.5F;
+    float sunY      = 0.25F;
+    float sunElev   = 0.5F;
+    float moonX     = 0.5F;
+    float moonY     = 0.85F;
+    float moonElev  = -0.5F;
+    float moonPhase = 0.5F;
+    float clouds    = 0.35F;
+    float fog       = 0.F;
+    float storm     = 0.F;
+    float                flash     = 0.F;
+    float                cloudOff  = 0.F;
+    std::array<float, 3> bg        = {0.06F, 0.07F, 0.10F};
+    std::array<float, 3> accent    = {0.45F, 0.65F, 0.95F};
+};
+
 class CFxRenderer {
   public:
     ~CFxRenderer();
 
     void drawAmbient(Render::CRenderContext& ctx, const SAmbientParams& params);
+    void drawSky(Render::CRenderContext& ctx, const SSkyParams& params);
     void drawCursorFx(Render::CRenderContext& ctx, const SCursorFxParams& params);
     void drawWater(Render::CRenderContext& ctx, const SWaterParams& params);
 
@@ -197,9 +219,9 @@ class CFxRenderer {
   private:
     struct SProgram {
         SP<CShader> shader;
-        GLint       win = -1, src = -1, dest = -1, t = -1, seed = -1, time = -1, scale = -1, target = -1, impact = -1;
+        GLint       win = -1, src = -1, dest = -1, t = -1, seed = -1, time = -1, scale = -1, target = -1, impact = -1, shadow = -1;
         GLint       tex2 = -1, content = -1, round = -1, roundPow = -1, contentOpaque = -1;
-        GLint       aCorner = -1, aCenter = -1, aRand = -1, aBary = -1, aZ = -1, aKind = -1, aSideN = -1;
+        GLint       aCorner = -1, aCenter = -1, aRand = -1, aBary = -1, aZ = -1, aKind = -1, aSideN = -1, aSize = -1;
         GLint       accent = -1, accent2 = -1, bgc = -1, opacity = -1;
         // snow
         GLint       layers = -1, layer = -1, off = -1, density = -1, swayT = -1, cap = -1, capH = -1, capRound = -1, capNs = -1, capPow = -1;
@@ -216,13 +238,17 @@ class CFxRenderer {
     bool                            m_initialized = false;
     bool                            m_failed      = false;
     std::array<SProgram, FX_COUNT>  m_programs;
-    SProgram                        m_snow, m_cap, m_rain, m_splash, m_matrix, m_ambient, m_sparkle, m_ring, m_firepaint, m_water;
+    SProgram                        m_snow, m_cap, m_rain, m_splash, m_matrix, m_ambient, m_sky, m_blit, m_sparkle, m_ring, m_firepaint, m_water;
     GLuint                          m_waterTex = 0, m_waterFbo = 0;
     Vector2D                        m_waterSize;
+    GLuint                          m_skyTex = 0, m_skyFbo = 0;
+    Vector2D                        m_skySize;
+    float                           m_skyLastRender = -1.F;
     GLint                           loc(const SProgram& prog, const char* name);
     GLuint                          m_glyphAtlas = 0;
     bool                            buildGlyphAtlas();
     GLuint                          m_meshVao = 0, m_meshVbo = 0;
+    uint64_t                        m_lastMeshId = 0;
 };
 
 inline UP<CFxRenderer> g_pFxRenderer;

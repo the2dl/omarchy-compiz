@@ -71,6 +71,8 @@
   "desktop.aurora": "Aurora",
   "row.water": "Water ripples",
   "hint.water": "Click the desktop to ripple the wallpaper; raindrops ripple it too",
+  "row.follow_weather": "Follow weather",
+  "hint.follow_weather": "Live sky, moving sun & moon, clouds, rain and snow for your location",
   "section.pointer": "Pointer",
   "row.sparkles": "Sparkle trail",
   "hint.sparkles": "Sparkles follow the pointer",

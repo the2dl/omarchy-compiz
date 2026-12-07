@@ -37,7 +37,7 @@ KEYS="enabled open_effect close_effect duration_ms open_duration_ms close_durati
   lamp_target replace_open_animation decode_theme_colors snow snow_layer snow_amount snow_wind snow_settle
   rain rain_amount rain_layer wobbly wobbly_style workspace_motion matrix matrix_color matrix_amount
   matrix_layer panel_effect panel_duration_ms ambient ambient_amount ambient_layer cursor_trail cursor_find
-  firepaint water"
+  firepaint water follow_weather"
 
 die() {
   echo "omarchy-compiz-ctl: $*" >&2
@@ -46,7 +46,7 @@ die() {
 
 kind_of() {
   case "$1" in
-    enabled | replace_open_animation | decode_theme_colors | snow | snow_settle | rain | wobbly | matrix | cursor_find | firepaint | water) echo bool ;;
+    enabled | replace_open_animation | decode_theme_colors | snow | snow_settle | rain | wobbly | matrix | cursor_find | firepaint | water | follow_weather) echo bool ;;
     ambient | ambient_amount | ambient_layer | cursor_trail) echo str ;;
     duration_ms | open_duration_ms | close_duration_ms | burn_duration_ms | panel_duration_ms) echo int ;;
     panel_effect | open_effect | close_effect | lamp_target | snow_layer | snow_amount | snow_wind | rain_amount | rain_layer | wobbly_style | workspace_motion | matrix_color | matrix_amount | matrix_layer) echo str ;;
@@ -78,7 +78,7 @@ validate() {
     matrix_color) [[ $value == green || $value == theme ]] || die "matrix_color must be green or theme" ;;
     matrix_amount) [[ " sparse normal dense " == *" $value "* ]] || die "matrix_amount must be sparse, normal or dense" ;;
     matrix_layer) [[ $value == front || $value == behind ]] || die "matrix_layer must be front or behind" ;;
-    enabled | replace_open_animation | decode_theme_colors | snow | snow_settle | rain | wobbly | matrix | cursor_find | firepaint | water)
+    enabled | replace_open_animation | decode_theme_colors | snow | snow_settle | rain | wobbly | matrix | cursor_find | firepaint | water | follow_weather)
       [[ $value == true || $value == false ]] || die "$key must be true or false" ;;
     duration_ms) [[ $value =~ ^[0-9]+$ ]] && ((value >= 50 && value <= 5000)) || die "duration_ms must be 50-5000" ;;
     burn_duration_ms) [[ $value =~ ^[0-9]+$ ]] && ((value <= 10000)) || die "burn_duration_ms must be 0-10000" ;;

@@ -1698,7 +1698,7 @@ void main() {
                 float h3 = hash12(id * 3.3 + 7.1);
                 vec2  c  = (id + 0.22 + 0.56 * vec2(h2, h3)) * cell;
                 float d  = length(p - c);
-                float r  = (k == 0 ? 1.05 : 1.65) * u_scale * (0.65 + 0.7 * h3);
+                float r  = (k == 0 ? 0.42 : 0.62) * u_scale * (0.65 + 0.7 * h3); // pinpoint at full res
                 float tw = 0.65 + 0.35 * sin(u_time * (1.2 + h2 * 2.8) + h3 * 25.0);
                 vec3  st = mix(vec3(0.75, 0.84, 1.0), vec3(1.0, 0.92, 0.78), h2);
                 stars += st * exp(-d * d / (r * r)) * tw * starFade * (k == 0 ? 0.55 : 0.95);
@@ -1741,7 +1741,7 @@ void main() {
         float glowK   = mix(0.62, 1.0, themeLight);
         float scatter = exp(-dSun * 2.3) * (0.18 + 0.34 * golden) * (0.28 + 0.72 * clearK) * glowK;
         float halo    = exp(-dSun * 9.0) * 0.42 * (0.18 + 0.82 * clearK) * glowK;
-        float disc    = smoothstep(0.040, 0.024, dSun) * (1.0 - clouds * 0.86);
+        float disc    = smoothstep(0.034, 0.029, dSun) * (1.0 - clouds * 0.86);
 
         vec3 sunGlow = sunCol * (scatter + halo) * sunVis;
         acc.rgb += sunGlow;

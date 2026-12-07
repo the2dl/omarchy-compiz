@@ -120,7 +120,7 @@ static float durationFor(eEffect effect, float base) {
     if (effect == FX_SHATTER)
         return base * 1.9F;
     if (effect == FX_DUST)
-        return base * 1.45F;
+        return base * 2.5F; // the dust needs time to drift away
     return base;
 }
 
@@ -2707,7 +2707,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         nullptr);
     g_pEventLoopManager->addTimer(g_syncTimer);
 
-    return {"omarchy-compiz", "Compiz-style window effects, desktop scenes and pointer effects", "the2dl", "1.1.0"};
+    return {"omarchy-compiz", "Compiz-style window effects, desktop scenes and pointer effects", "the2dl", "1.1.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

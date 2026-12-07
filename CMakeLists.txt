@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.27)
 
 project(omarchy-compiz
     DESCRIPTION "Compiz-style GLSL open/close window effects for Hyprland"
-    VERSION 1.1.0
+    VERSION 1.1.1
     LANGUAGES CXX
 )
 

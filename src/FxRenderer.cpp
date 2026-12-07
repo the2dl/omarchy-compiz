@@ -1206,10 +1206,11 @@ void CFxRenderer::drawSky(CRenderContext& ctx, const SSkyParams& p) {
     if (box.w < 1 || box.h < 1)
         return;
 
-    // Render atmospheric sky/clouds into a 1/4-scale offscreen FBO at ~20 FPS
-    // (16x fewer pixels on 5K displays!) and bilinearly composite onto the monitor.
-    const int      SW     = std::max(64, sc<int>(box.w / 4.0));
-    const int      SH     = std::max(64, sc<int>(box.h / 4.0));
+    // Render the sky into a full-resolution offscreen texture at ~20 FPS and
+    // composite it every frame. (A 1/4-scale buffer was 16x cheaper but
+    // visibly blurry once stretched: stars, the moon's rim and cloud edges.)
+    const int      SW     = std::max(64, sc<int>(box.w));
+    const int      SH     = std::max(64, sc<int>(box.h));
     const Vector2D TARGET = {sc<double>(SW), sc<double>(SH)};
     const auto&    GL     = GL::g_pHyprOpenGL;
 
@@ -1257,7 +1258,7 @@ void CFxRenderer::drawSky(CRenderContext& ctx, const SSkyParams& p) {
         glUniform1f(loc(m_sky, "u_cloudOff"), p.cloudOff);
         glUniform3f(m_sky.bgc, p.bg[0], p.bg[1], p.bg[2]);
         glUniform3f(m_sky.accent, p.accent[0], p.accent[1], p.accent[2]);
-        glUniform1f(m_sky.scale, std::max(p.scale * 0.35F, 0.75F));
+        glUniform1f(m_sky.scale, std::max(p.scale * 1.4F, 3.F)); // same star spacing as the old 1/4-scale buffer
         glUniform1f(m_sky.time, p.time);
 
         glBindVertexArray(m_sky.shader->getUniformLocation(SHADER_SHADER_VAO));

@@ -2269,7 +2269,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         nullptr);
     g_pEventLoopManager->addTimer(g_syncTimer);
 
-    return {"omarchy-compiz", "Compiz-style window effects, desktop scenes and pointer effects", "the2dl", "1.0.0"};
+    return {"omarchy-compiz", "Compiz-style window effects, desktop scenes and pointer effects", "the2dl", "1.0.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
